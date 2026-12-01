@@ -99,6 +99,7 @@ const CSS = `
 *{box-sizing:border-box}
 html{background:var(--paper)}
 body{margin:0;color:var(--ink);font:400 17px/1.6 ui-rounded,'SF Pro Rounded','Nunito','Varela Round',system-ui,-apple-system,'Segoe UI',sans-serif}
+:lang(ko) body{font-family:ui-rounded,'SF Pro Rounded','Apple SD Gothic Neo','Malgun Gothic','Noto Sans KR',system-ui,sans-serif;word-break:keep-all;overflow-wrap:break-word}
 a{color:inherit;text-decoration-color:var(--line);text-underline-offset:3px}
 a:hover{text-decoration-color:var(--accent)}
 header,main,footer{max-width:760px;margin:0 auto;padding:0 20px}

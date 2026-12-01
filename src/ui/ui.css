@@ -19,6 +19,13 @@
 :root:lang(zh) {
   --lc-font: ui-rounded, 'SF Pro Rounded', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', system-ui, sans-serif;
 }
+/* Korean: put native Korean faces ahead of the Japanese rounded fallback, and wrap by word (어절)
+   while still breaking long unbroken strings safely. */
+:root:lang(ko) {
+  --lc-font: ui-rounded, 'SF Pro Rounded', 'Apple SD Gothic Neo', 'Malgun Gothic', 'Noto Sans KR', system-ui, sans-serif;
+  word-break: keep-all;
+  overflow-wrap: break-word;
+}
 
 .lc-ui {
   position: fixed;
