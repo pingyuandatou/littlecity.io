@@ -324,3 +324,80 @@ describe('what the device says it is', () => {
     for (const gpu of ['', 'Apple GPU', 'ANGLE (Apple, ANGLE Metal Renderer: Apple M1)', 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060)', 'Adreno (TM) 750', 'Mali-G715']) expect(deviceLevel(l, { gpu })).toBe(0);
   });
 });
+
+describe('power-aware levels and governor', () => {
+  test('balanced options cap pixelRatio at 2 and skip super-sampling on 1x displays', () => {
+    const opts = { maxPixelRatio: 2, allowSuperSample: false, preferHalfInk: false };
+    expect(qualityLevels(1, opts)).toEqual([
+      { pixelRatio: 1, superSample: 1, halfInk: false },
+      { pixelRatio: 1, superSample: 1, halfInk: true },
+      { pixelRatio: 0.75, superSample: 1, halfInk: false, rough: true },
+      { pixelRatio: 0.5, superSample: 1, halfInk: false, rough: true },
+    ]);
+    expect(qualityLevels(3, opts)).toEqual(qualityLevels(2, opts));
+    expect(qualityLevels(3, opts)[0]).toEqual({ pixelRatio: 2, superSample: 1, halfInk: false });
+  });
+
+  test('eco options cap pixelRatio at 1.5 and start directly at half-resolution ink', () => {
+    const opts = { maxPixelRatio: 1.5, allowSuperSample: false, preferHalfInk: true };
+    expect(qualityLevels(1, opts)).toEqual([
+      { pixelRatio: 1, superSample: 1, halfInk: true },
+      { pixelRatio: 0.75, superSample: 1, halfInk: false, rough: true },
+      { pixelRatio: 0.5, superSample: 1, halfInk: false, rough: true },
+    ]);
+    expect(qualityLevels(2, opts)).toEqual([
+      { pixelRatio: 1.5, superSample: 1, halfInk: true },
+      { pixelRatio: 1, superSample: 1, halfInk: false, rough: true },
+      { pixelRatio: 0.7, superSample: 1, halfInk: false, rough: true },
+    ]);
+    expect(qualityLevels(3, opts)).toEqual(qualityLevels(2, opts));
+  });
+
+  test('setTargetFrameMs prevents intentional 30fps and 20fps pacing from triggering quality downgrades', () => {
+    for (const fps of [30, 20]) {
+      const targetMs = 1000 / fps;
+      const levels = qualityLevels(2, { maxPixelRatio: 2, allowSuperSample: false });
+      const g = createGovernor(levels.length, 0, (i) => levels[i]!.rough === true);
+      g.setTargetFrameMs?.(targetMs);
+      const changes: number[] = [];
+      for (let t = 0; t < 60_000; ) {
+        const gap = targetMs + ((t * 7) % 3) * 0.2;
+        t += gap;
+        const to = g.frame(gap, true);
+        if (to !== null) changes.push(to);
+      }
+      expect(changes, `steady ${fps}fps`).toEqual([]);
+      expect(g.level, `steady ${fps}fps`).toBe(0);
+    }
+  });
+
+  test('setTargetFrameMs still catches genuine GPU lag when frames exceed the target interval', () => {
+    const levels = qualityLevels(2, { maxPixelRatio: 2, allowSuperSample: false });
+    const g = createGovernor(levels.length, 0, (i) => levels[i]!.rough === true);
+    g.setTargetFrameMs?.(1000 / 30);
+    for (let t = 0; t < 30_000; ) {
+      // Level 0 lags at 60ms (~16fps) despite 30fps target; level 1 holds steady 33.3ms
+      const gap = g.level === 0 ? 60 : 33.33;
+      t += gap;
+      g.frame(gap, true);
+    }
+    expect(g.level).toBe(1);
+  });
+
+  test('switching targetFrameMs between 60fps and 30fps mid-window does not cause false downgrades', () => {
+    const levels = qualityLevels(2, { maxPixelRatio: 2, allowSuperSample: false });
+    const g = createGovernor(levels.length, 0, (i) => levels[i]!.rough === true);
+    const changes: number[] = [];
+    for (let t = 0; t < 60_000; ) {
+      // Alternate active (60fps) for 1s and idle (30fps) for 3s
+      const active = t % 4000 < 1000;
+      const gap = active ? 1000 / 60 : 1000 / 30;
+      g.setTargetFrameMs?.(gap);
+      t += gap;
+      const to = g.frame(gap, active);
+      if (to !== null) changes.push(to);
+    }
+    expect(changes).toEqual([]);
+    expect(g.level).toBe(0);
+  });
+});

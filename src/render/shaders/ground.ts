@@ -97,6 +97,15 @@ void main(){
   float h0 = heightAt(p);
   // Contact: two rings of taps; anything a hand's width taller than here counts.
   float contact = 0.0;
+#ifdef SHADE_16
+  for (int i = 0; i < 8; i++) {
+    float a = float(i) * 0.7854;
+    vec2 d = vec2(cos(a), sin(a));
+    bool outer = (i & 1) == 1;
+    contact += smoothstep(0.1, 0.45, heightAt(p + d * (outer ? 0.28 : 0.15)) - h0) * (outer ? 0.4 : 0.6);
+  }
+  contact /= 4.0;
+#else
   for (int i = 0; i < 8; i++) {
     float a = float(i) * 0.7854;
     vec2 d = vec2(cos(a), sin(a));
@@ -104,12 +113,21 @@ void main(){
     contact += smoothstep(0.1, 0.45, heightAt(p + vec2(d.x * 0.9239 - d.y * 0.3827, d.x * 0.3827 + d.y * 0.9239) * 0.3) - h0) * 0.4;
   }
   contact /= 8.0;
+#endif
   // Cast: walk toward the light and remember the steepest thing in the way.
   float horizon = 0.0;
+#ifdef SHADE_16
+  for (int i = 0; i < 16; i++) {
+    float u = float(i) / 15.0;
+    float t = 0.05 + 2.4 * u * (0.65 + 0.35 * u);
+    horizon = max(horizon, (heightAt(p + uToLight * t) - h0 - 0.06) / t);
+  }
+#else
   for (int i = 0; i < 32; i++) {
     float t = 0.05 + 2.4 * pow(float(i) / 31.0, 1.3);
     horizon = max(horizon, (heightAt(p + uToLight * t) - h0 - 0.06) / t);
   }
+#endif
   oColor = vec4(contact, clamp(horizon / 3.0, 0.0, 1.0), 0.0, 1.0);
 }
 `;

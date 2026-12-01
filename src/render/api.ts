@@ -12,6 +12,7 @@ import type { CellKey } from '@/core/grid';
 import type { Vec3 } from '@/core/mat4';
 import type { LifeStage, Signals } from '@/life/api';
 import type { DressingPlan, ShapePlan, StructureId } from '@/resolve/plan';
+import type { PowerProfile } from './power';
 
 /** Orthographic orbit camera. Scenario cameras use the same shape. */
 export interface CameraPose {
@@ -71,6 +72,10 @@ export interface ViewStats {
   rebuild?: { generators: number; layers: number; parts: number; view: number; structures: number; vertices: number };
   /** Added for mischief. Structures whose new drawing is still waiting (setTown's `spread`); their old one shows meanwhile. */
   pending: number;
+  /** Number of grounding height+shade bakes performed since view creation. */
+  groundBakes?: number;
+  /** Number of wind field texture uploads performed since view creation. */
+  windUploads?: number;
 }
 
 export interface ViewOptions {
@@ -90,6 +95,8 @@ export interface ViewOptions {
    * through Direct3D (Windows). For the tests.
    */
   packed?: boolean;
+  /** Thermal & power profile (src/render/power.ts). Defaults to 'ultra' when omitted. */
+  power?: PowerProfile;
 }
 
 export interface TownView {
@@ -174,6 +181,8 @@ export interface TownView {
   gpu?(): string;
   /** Changes to a level (an index into quality().levels). */
   setQuality?(level: number): void;
+  /** Updates the thermal & power profile at runtime without recreating the WebGL context. */
+  setPower?(profile: PowerProfile): void;
 
   /** Match the canvas's CSS size. Call on window resize. */
   resize(width: number, height: number): void;

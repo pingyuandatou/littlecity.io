@@ -12,6 +12,7 @@
 // Owner: Interface.
 
 import { LANG_NAMES, LANGS, t, type Lang } from '@/i18n';
+import { nextPowerMode, type PowerMode } from '@/render/power';
 import { ISLAND_KIND_NAMES, ISLAND_KINDS, type IslandKind } from '@/terrain/kinds';
 import { CHARACTER_NAMES, CHARACTERS, type Character } from '@/townmaker/character';
 import { el, iconButton, setIcon } from './dom';
@@ -49,6 +50,9 @@ export interface MenuActions {
   setMusicVolume?(v: number): void;
   soundVolume?(): number;
   setSoundVolume?(v: number): void;
+  /** Graphics/power tier (eco / balanced / ultra). Left out of the menu when absent. */
+  power?(): PowerMode;
+  setPower?(mode: PowerMode): void;
   /** The guide to special buildings, where it has no button of its own (a phone). Left out of the menu when false. */
   guide?(): void;
   showGuide?(): boolean;
@@ -237,6 +241,25 @@ export function createMenu(actions: MenuActions): Menu {
         : null;
     sounds?.classList.toggle('lc-menu-volume-off', !soundOn);
     music?.classList.toggle('lc-menu-volume-off', !soundOn);
+    const powerLabel = (mode: PowerMode): string =>
+      mode === 'eco' ? t('Graphics: Eco') : mode === 'ultra' ? t('Graphics: Ultra') : t('Graphics: Balanced');
+    const power =
+      actions.power && actions.setPower
+        ? item(
+            'power',
+            'power',
+            powerLabel(actions.power()),
+            () => {
+              const next = nextPowerMode(actions.power!());
+              actions.setPower!(next);
+              const text = powerLabel(next);
+              power!.querySelector('.lc-btn-label')!.textContent = text;
+              power!.setAttribute('aria-label', text);
+              power!.title = text;
+            },
+            true,
+          )
+        : null;
     const label = (on: boolean): string => (on ? t('Rebuild: on') : t('Rebuild: off'));
     const rebuild =
       actions.rebuild && actions.setRebuild
@@ -300,6 +323,7 @@ export function createMenu(actions: MenuActions): Menu {
       ...(music ? [music] : []),
       sound,
       ...(sounds ? [sounds] : []),
+      ...(power ? [power] : []),
       ...(rebuild ? [rebuild] : []),
       ...(raiders ? [raiders] : []),
       ...(stats ? [stats] : []),

@@ -23,6 +23,7 @@ import { holdYear, type SeasonHold, type WeatherHold } from '@/life/season';
 import { partPhases } from '@/life/signals';
 import { createSlider, type SliderStop } from './slider';
 import type { CameraPose, Ghost, TownView } from '@/render/api';
+import type { PowerMode } from '@/render/power';
 import type { Game } from '@/app/game';
 import { brushAt, copyLook, landColumn, levelSteps, lineCells, planErase, planUse, treeSwap, type ActionContext, type Plan, type ToolState } from './actions';
 import { el, iconButton, installTheme, isCoarsePointer, isPhone, PHONE_QUERY, setIcon } from './dom';
@@ -102,6 +103,9 @@ export interface InterfaceHost {
   parent?: HTMLElement;
   /** The language the game speaks (src/i18n): the one in use, and the player's choice of another. Without it, no menu entry. */
   language?: { current(): Lang; choose(lang: Lang): void };
+  /** Graphics/power tier (src/render/power.ts): the mode in use, and switching tiers live. Without it, no menu entry. */
+  power?(): PowerMode;
+  setPower?(mode: PowerMode): void;
 }
 
 export interface Interface {
@@ -488,6 +492,7 @@ export function createInterface(host: InterfaceHost): Interface {
     setMusicVolume: (v) => void writeVolume(MUSIC_VOLUME_KEY, MUSIC_VOLUME_EVENT, v),
     soundVolume: () => readVolume(SOUND_VOLUME_KEY, SOUND_VOLUME_DEFAULT),
     setSoundVolume: (v) => void writeVolume(SOUND_VOLUME_KEY, SOUND_VOLUME_EVENT, v),
+    ...(host.power && host.setPower ? { power: host.power, setPower: host.setPower } : {}),
     raiders: () => raidsOf(view.stage).auto,
     setRaiders(on) {
       raidsOf(view.stage).auto = on;

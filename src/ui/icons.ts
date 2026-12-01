@@ -616,6 +616,14 @@ const DRAWINGS: Record<string, string> = {
   volume:
     `<path d="M10.6 19.6 L17.6 19.4 L26.6 11.6 L26.8 36.4 L17.6 28.6 L10.8 28.6 Z" fill="${C.white}"/>` +
     `<path stroke-width="2.4" d="M32 18.4 Q36.4 24 32 29.8"/>`,
+  // The menu's Graphics/power row: a hand-drawn dial with three pastel zones and a needle.
+  power:
+    `<path d="M6.8 31.4 A17.2 17.2 0 0 1 41.2 31.4 Q24 33.8 6.8 31.4 Z" fill="${C.white}"/>` +
+    `<path stroke="${C.leaf}" stroke-width="3.2" d="M10.9 28.6 A13.4 13.4 0 0 1 16.9 20"/>` +
+    `<path stroke="${C.yellow}" stroke-width="3.2" d="M19.4 18.8 A13.4 13.4 0 0 1 28.6 18.8"/>` +
+    `<path stroke="${C.orange}" stroke-width="3.2" d="M31.1 20 A13.4 13.4 0 0 1 37.1 28.6"/>` +
+    `<path stroke-width="2.6" d="M24 31.4 L31.2 21.8"/>` +
+    `<circle cx="24" cy="31.4" r="3.4" fill="${C.yellow}"/>`,
   // The menu's Language row: a globe, its meridians and parallels.
   language:
     `<path stroke-width="2.6" d="M24 8.4 Q39.8 8.6 39.6 24.2 Q39.4 39.8 23.8 39.6 Q8.2 39.4 8.4 23.8 Q8.6 8.2 24 8.4 Z" fill="${C.shallow}"/>` +

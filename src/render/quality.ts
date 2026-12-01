@@ -42,27 +42,46 @@ export interface Quality {
   rough?: true;
 }
 
+export interface QualityLevelsOptions {
+  maxPixelRatio?: number;
+  allowSuperSample?: boolean;
+  preferHalfInk?: boolean;
+}
+
 /** The levels for a screen of this device pixel ratio, sharpest first. */
-export function qualityLevels(devicePixelRatio: number): Quality[] {
-  const start = Math.max(1, Math.min(3, devicePixelRatio || 1));
+export function qualityLevels(devicePixelRatio: number, opts?: QualityLevelsOptions): Quality[] {
+  const cap = opts?.maxPixelRatio ?? 3;
+  const allowSuper = opts?.allowSuperSample ?? true;
+  const preferHalf = opts?.preferHalfInk ?? false;
+  const start = Math.max(1, Math.min(cap, devicePixelRatio || 1));
+  let out: Quality[];
   if (start < 1.5) {
-    return [
-      { pixelRatio: start, superSample: 2, halfInk: false },
-      // Most of the smoothness for 56% of the pixels: the step a big screen can afford.
-      { pixelRatio: start, superSample: 1.5, halfInk: false },
+    out = [
+      ...(allowSuper
+        ? [
+            { pixelRatio: start, superSample: 2, halfInk: false },
+            // Most of the smoothness for 56% of the pixels: the step a big screen can afford.
+            { pixelRatio: start, superSample: 1.5, halfInk: false },
+          ]
+        : []),
       { pixelRatio: start, superSample: 1, halfInk: false },
       { pixelRatio: start, superSample: 1, halfInk: true },
       // (The ink in full: at half of so few pixels a line is a smear, and the ink is the cheap pass.)
       { pixelRatio: start * 0.75, superSample: 1, halfInk: false, rough: true },
       { pixelRatio: start * 0.5, superSample: 1, halfInk: false, rough: true },
     ];
+  } else {
+    out = [{ pixelRatio: start, superSample: 1, halfInk: false }];
+    for (const r of [2.5, 2]) if (r < start - 0.25) out.push({ pixelRatio: r, superSample: 1, halfInk: false });
+    const low = Math.min(start, 2);
+    out.push({ pixelRatio: low, superSample: 1, halfInk: true });
+    if (low > 1.5) out.push({ pixelRatio: 1.5, superSample: 1, halfInk: true });
+    for (const r of [1, 0.7]) out.push({ pixelRatio: r, superSample: 1, halfInk: false, rough: true });
   }
-  const out: Quality[] = [{ pixelRatio: start, superSample: 1, halfInk: false }];
-  for (const r of [2.5, 2]) if (r < start - 0.25) out.push({ pixelRatio: r, superSample: 1, halfInk: false });
-  const low = Math.min(start, 2);
-  out.push({ pixelRatio: low, superSample: 1, halfInk: true });
-  if (low > 1.5) out.push({ pixelRatio: 1.5, superSample: 1, halfInk: true });
-  for (const r of [1, 0.7]) out.push({ pixelRatio: r, superSample: 1, halfInk: false, rough: true });
+  if (preferHalf) {
+    const idx = out.findIndex((q) => q.halfInk);
+    if (idx > 0) out = out.slice(idx);
+  }
   return out;
 }
 
@@ -170,11 +189,18 @@ export interface Governor {
    * the level to change to, when it changes, or null.
    */
   frame(gapMs: number, moving: boolean, busy?: boolean, work?: number): number | null;
+  /**
+   * Sets the pacer's intentional target frame interval in milliseconds (0 = 60Hz baseline).
+   * When > 17 ms (e.g. 30fps or 20fps power-saving), slow/fast thresholds scale relative to the
+   * target so intentional frame pacing is never misjudged as GPU lag.
+   */
+  setTargetFrameMs?(ms: number): void;
 }
 
 export function createGovernor(levels: number, start = 0, rough: (level: number) => boolean = () => false): Governor {
   let level = Math.max(0, Math.min(levels - 1, start));
   let clock = 0;
+  let targetFrameMs = 0;
   let quietUntil = GOVERNOR.settle;
   let gaps: number[] = [];
   /** The frames the page was busy in, its own work taken off. */
@@ -199,6 +225,31 @@ export function createGovernor(levels: number, start = 0, rough: (level: number)
   /** It started below its sharpest, on somebody's word (last time's, or the device's): not yet known to be needed. */
   let untested = start > 0;
 
+  const thresholds = () => {
+    if (targetFrameMs <= 17) {
+      return {
+        slowMedian: GOVERNOR.slowMedian,
+        verySlow: GOVERNOR.verySlow,
+        longFrame: GOVERNOR.longFrame,
+        fastMedian: GOVERNOR.fastMedian,
+        fastP90: GOVERNOR.fastP90,
+        roughAt: GOVERNOR.roughAt,
+        crawl: GOVERNOR.crawl,
+        stall: GOVERNOR.stall,
+      };
+    }
+    return {
+      slowMedian: Math.max(GOVERNOR.slowMedian, targetFrameMs * 1.25),
+      verySlow: Math.max(GOVERNOR.verySlow, targetFrameMs * 1.6),
+      longFrame: Math.max(GOVERNOR.longFrame, targetFrameMs * 1.8),
+      fastMedian: Math.max(GOVERNOR.fastMedian, targetFrameMs * 1.08),
+      fastP90: Math.max(GOVERNOR.fastP90, targetFrameMs * 1.18),
+      roughAt: Math.max(GOVERNOR.roughAt, targetFrameMs * 2.0),
+      crawl: Math.max(GOVERNOR.crawl, targetFrameMs * 2.5),
+      stall: Math.max(GOVERNOR.stall, targetFrameMs * 4.0),
+    };
+  };
+
   const medianOf = (xs: readonly number[]): number => [...xs].sort((a, b) => a - b)[xs.length >> 1] ?? 0;
   type Verdict = { verdict: 'slow' | 'fast' | 'ok'; median: number; long: number };
   /** What the window says, its median frame and its share of long ones. */
@@ -216,32 +267,46 @@ export function createGovernor(levels: number, start = 0, rough: (level: number)
     if (s.length < GOVERNOR.fewest) return ok;
     const median = s[s.length >> 1]!;
     const p90 = s[Math.floor(s.length * 0.9)]!;
+    const th = thresholds();
     if (own && median <= own.median * GOVERNOR.ownPace) {
       // This device's own pace: no slower than it is anyway, and nothing to be had by going down.
       const long = s.filter((g) => g > own!.median * GOVERNOR.longRatio).length / s.length;
       if (long <= Math.max(GOVERNOR.slowShare, own.long * 1.5)) return { verdict: 'fast', median, long };
     }
-    const longAt = Math.min(GOVERNOR.longFrame, median * GOVERNOR.longRatio);
+    const longAt = Math.min(th.longFrame, median * GOVERNOR.longRatio);
     const long = s.filter((g) => g > longAt).length / s.length;
-    if (median > GOVERNOR.slowMedian || long >= GOVERNOR.slowShare) return { verdict: 'slow', median, long };
-    return { verdict: median <= GOVERNOR.fastMedian && p90 <= GOVERNOR.fastP90 && long <= GOVERNOR.fastShare ? 'fast' : 'ok', median, long };
+    if (median > th.slowMedian || long >= GOVERNOR.slowShare) return { verdict: 'slow', median, long };
+    return { verdict: median <= th.fastMedian && p90 <= th.fastP90 && long <= GOVERNOR.fastShare ? 'fast' : 'ok', median, long };
   };
   /** The level to step down to from a window whose median frame was this long (the level now: nowhere to go). */
   const below = (median: number): number => {
-    let to = median > GOVERNOR.stall ? levels - 1 : Math.min(levels - 1, level + (median > GOVERNOR.crawl ? 2 : 1));
-    if (median <= GOVERNOR.roughAt) while (to > level && rough(to)) to--;
+    const th = thresholds();
+    let to = median > th.stall ? levels - 1 : Math.min(levels - 1, level + (median > th.crawl ? 2 : 1));
+    if (median <= th.roughAt) while (to > level && rough(to)) to--;
     return to;
   };
   const helped = (v: Verdict): boolean => {
     if (!attempt) return true;
+    const th = thresholds();
     // Slow by its median: the median must have come down. Slow by its long frames only: those must have.
-    if (attempt.median > GOVERNOR.slowMedian) return v.median <= attempt.median * GOVERNOR.worth;
+    if (attempt.median > th.slowMedian) return v.median <= attempt.median * GOVERNOR.worth;
     return v.median <= attempt.median * 1.1 && v.long <= attempt.long * GOVERNOR.worthLong;
   };
 
   return {
     get level() {
       return level;
+    },
+    setTargetFrameMs(ms: number) {
+      const next = Number.isFinite(ms) && ms > 0 ? ms : 0;
+      const eff = (x: number): number => (x > 17 ? x : 16.67);
+      if (Math.abs(eff(next) - eff(targetFrameMs)) > 1) {
+        // Flush partial window when target cadence changes so mixed-cadence frames are not judged together.
+        gaps = [];
+        busyGaps = [];
+        windowStart = clock;
+      }
+      targetFrameMs = next;
     },
     frame(gapMs, moving, busy = false, work = 0) {
       clock += Math.min(gapMs, GOVERNOR.window / 2);
@@ -267,9 +332,10 @@ export function createGovernor(levels: number, start = 0, rough: (level: number)
       if (busy) busyGaps.push(Math.max(0, gapMs - work));
       else gaps.push(gapMs);
       if (clock - windowStart < GOVERNOR.window || gaps.length + busyGaps.length < GOVERNOR.fewest) return null;
+      const th = thresholds();
       const v = judge();
       const { verdict, median } = v;
-      const verySlow = verdict === 'slow' && median > GOVERNOR.verySlow;
+      const verySlow = verdict === 'slow' && median > th.verySlow;
       gaps = [];
       busyGaps = [];
       windowStart = clock;
@@ -278,7 +344,7 @@ export function createGovernor(levels: number, start = 0, rough: (level: number)
         slowRun++;
         if (trial && clock <= trial.until) {
           // Not so slow that going back to a rough level is worth it: it stays, at less than 60 but sharp.
-          if (rough(trial.from) && median <= GOVERNOR.roughAt) {
+          if (rough(trial.from) && median <= th.roughAt) {
             trial = null;
             return null;
           }
@@ -293,12 +359,12 @@ export function createGovernor(levels: number, start = 0, rough: (level: number)
         }
         const to = below(median);
         // Straight down takes two windows to believe: one may be a stall that is already over.
-        const sure = median > GOVERNOR.crawl ? slowRun >= 2 : slowRun >= GOVERNOR.slowWindows || verySlow;
+        const sure = median > th.crawl ? slowRun >= 2 : slowRun >= GOVERNOR.slowWindows || verySlow;
         if (!sure) return null;
         if (to > level) {
           untested = false;
           attempt ??= { from: level, median, long: v.long };
-          pending = { to, since: clock, up: false, now: median > GOVERNOR.crawl };
+          pending = { to, since: clock, up: false, now: median > th.crawl };
           slowRun = 0;
           // A level it had come back up to, that kept up for a while and no longer does (a level at
           // the edge): not straight back to it, and a longer wait each time.
@@ -326,7 +392,7 @@ export function createGovernor(levels: number, start = 0, rough: (level: number)
       // (A pace that was the device's own, and is left well behind: a cap lifted.)
       if (own && median > 0 && median < own.median * 0.7) own = null;
       if (attempt && verdict !== 'ok') {
-        if (median > 0 && level > attempt.from && attempt.median > GOVERNOR.crawl) before = attempt.from;
+        if (median > 0 && level > attempt.from && attempt.median > th.crawl) before = attempt.from;
         attempt = null;
       }
       slowRun = 0;

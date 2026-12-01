@@ -242,8 +242,12 @@ vec4 penAt(vec2 uv, float t){
 #ifndef INK_TEX
   // (Where the lines came from the half-resolution ink pass only the density is read here, and a
   // density that differs either side of an outline does not show.)
+#ifdef INK_2TAP
+  d = NEARER(d, NEARER(texture(tDepth, uv + r * 0.7071).x, texture(tDepth, uv - r * 0.7071).x));
+#else
   d = NEARER(d, NEARER(texture(tDepth, uv + vec2(r.x, 0.0)).x, texture(tDepth, uv - vec2(r.x, 0.0)).x));
   d = NEARER(d, NEARER(texture(tDepth, uv + vec2(0.0, r.y)).x, texture(tDepth, uv - vec2(0.0, r.y)).x));
+#endif
 #endif
   vec2 ndc = uv * 2.0 - 1.0;
 #ifdef PERSP
@@ -323,7 +327,13 @@ float depthEdgeAt(vec2 uv, vec2 px){
 float edge(vec2 uv, float thick){
   vec2 px = thick * uPR * 0.5 / uOut;
   vec2 q = 0.5 / uOut;
-  vec2 t1 = vec2(q.x, 0.5 * q.y), t2 = vec2(-0.5 * q.x, q.y), t3 = vec2(-q.x, -0.5 * q.y), t4 = vec2(0.5 * q.x, -q.y);
+  vec2 t1 = vec2(q.x, 0.5 * q.y), t3 = vec2(-q.x, -0.5 * q.y);
+#ifdef INK_2TAP
+  float surf = 0.5 * (surfaceEdgeAt(uv + t1, px) + surfaceEdgeAt(uv + t3, px));
+  float depth = 0.5 * (depthEdgeAt(uv + t1, px) + depthEdgeAt(uv + t3, px));
+  return max(surf, depth);
+#else
+  vec2 t2 = vec2(-0.5 * q.x, q.y), t4 = vec2(0.5 * q.x, -q.y);
 #ifdef FINE_DEPTH
   return 0.25 * (max(surfaceEdgeAt(uv + t1, px), depthEdgeAt(uv + t1, px)) + max(surfaceEdgeAt(uv + t2, px), depthEdgeAt(uv + t2, px))
                + max(surfaceEdgeAt(uv + t3, px), depthEdgeAt(uv + t3, px)) + max(surfaceEdgeAt(uv + t4, px), depthEdgeAt(uv + t4, px)));
@@ -331,6 +341,7 @@ float edge(vec2 uv, float thick){
   float surf = 0.25 * (surfaceEdgeAt(uv + t1, px) + surfaceEdgeAt(uv + t2, px) + surfaceEdgeAt(uv + t3, px) + surfaceEdgeAt(uv + t4, px));
   float depth = 0.5 * (depthEdgeAt(uv + t1, px) + depthEdgeAt(uv + t3, px));
   return max(surf, depth);
+#endif
 #endif
 }
 
@@ -348,8 +359,12 @@ void main(){
   {
     vec2 r = 2.0 * uPR / uOut;
     float d = texture(tDepth, vUv).x;
+#ifdef INK_2TAP
+    d = NEARER(d, NEARER(texture(tDepth, vUv + r * 0.7071).x, texture(tDepth, vUv - r * 0.7071).x));
+#else
     d = NEARER(d, NEARER(texture(tDepth, vUv + vec2(r.x, 0.0)).x, texture(tDepth, vUv - vec2(r.x, 0.0)).x));
     d = NEARER(d, NEARER(texture(tDepth, vUv + vec2(0.0, r.y)).x, texture(tDepth, vUv - vec2(0.0, r.y)).x));
+#endif
     float css = uFocal / linZ(d);
     float nearPx = max(uInkPx.x + 1.0, uInkPx.y);
     float closeness = clamp((css - uInkPx.x) / (nearPx - uInkPx.x), 0.0, 1.0);
@@ -408,6 +423,20 @@ void main(){
     // A warm halo round anything lit: two rings of taps on the glow channel.
     float h = 0.0;
     vec3 hc = vec3(0.0);
+#ifdef HALO_FAST
+    for (int i = 0; i < 8; i++) {
+      float a = float(i) * 0.7854;
+      vec2 d = vec2(cos(a), sin(a)) * uPR / uOut;
+      bool outer = (i & 1) == 1;
+      float w = outer ? 0.6 : 1.0;
+      vec4 tap = texture(tColor, vUv + d * (outer ? 9.5 : 4.5));
+      h += w * tap.a;
+      hc += w * tap.rgb * tap.a;
+    }
+    // Seasons: while the festival's lights are up, a halo takes the colour of what glows.
+    vec3 warm = uFestive > 0.0 ? mix(uLampWarm, hc / max(h, 1e-3), uFestive * 0.7) : uLampWarm;
+    h = clamp(h / 4.0, 0.0, 1.0);
+#else
     for (int i = 0; i < 8; i++) {
       float a = float(i) * 0.7854;
       vec2 d = vec2(cos(a), sin(a)) * uPR / uOut;
@@ -418,6 +447,7 @@ void main(){
     // Seasons: while the festival's lights are up, a halo takes the colour of what glows.
     vec3 warm = uFestive > 0.0 ? mix(uLampWarm, hc / max(h, 1e-3), uFestive * 0.7) : uLampWarm;
     h = clamp(h / 8.0, 0.0, 1.0);
+#endif
     g += warm * h * uHalo * uGlow * (1.0 - glow) * 0.55;
   }
 

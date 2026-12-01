@@ -53,6 +53,7 @@ import {
   type CameraFrame,
 } from './camera';
 import { gradeAt } from './grade';
+import { powerProfile, type PowerProfile } from './power';
 import { qualityLevels, type Quality } from './quality';
 import { buildWithin, oldestFirst, REBUILD_BUDGET_MS, sameAnchors, sameKeys } from './rebuild-budget';
 import { paperOf, seasonFrame, seasonGrade } from './season';
@@ -74,6 +75,7 @@ import { eyeFrame, type EyeFrame } from './eyecam';
 const GROUND_ITEMS = 4;
 
 export type { CameraPose, Ghost, Ray, TownView, ViewOptions, ViewStats, EyePose } from './api';
+export type { PowerMode, PowerProfile } from './power';
 export { overrideRegistries, registriesFor } from './registries';
 
 /** The fixed light every surface is shaded from (the spike's). */
@@ -157,30 +159,37 @@ function looksLikePhone(): boolean {
 }
 
 export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}): TownView {
+  const phone = looksLikePhone();
+  let power: PowerProfile = opts.power ?? powerProfile('ultra', phone);
   const renderer = new THREE.WebGLRenderer({
     canvas,
     antialias: false,
     alpha: false,
     depth: true,
     stencil: false,
-    powerPreference: 'high-performance',
+    powerPreference: power.powerPreference,
     preserveDrawingBuffer: opts.preserveDrawingBuffer ?? false,
   });
   // How sharp the page is drawn (./quality.ts). Given a pixel ratio or an ink, the view keeps to it;
   // otherwise it has levels from its sharpest down, and the app's governor picks among them by how fast
   // frames really come (phones used to be held at a pixel ratio of 2 with half-resolution ink, a guess
   // that looked pixelated on a 3x screen).
-  const phone = looksLikePhone();
   const fixedQuality = opts.pixelRatio !== undefined || opts.ink === 'full' || opts.ink === 'half';
-  const levels: Quality[] = fixedQuality
-    ? (() => {
-        const pr = opts.pixelRatio ?? Math.min(globalThis.devicePixelRatio ?? 1, 2);
-        const half = opts.ink === 'half';
-        // The drawing is made at 2 device pixels per CSS pixel at least (as the spike did) and averaged
-        // down: that is what makes the colour edges under the ink smooth. Half-resolution ink skips it.
-        return [{ pixelRatio: pr, superSample: half || pr >= 1.5 ? 1 : 2, halfInk: half } as Quality];
-      })()
-    : qualityLevels(globalThis.devicePixelRatio ?? 1);
+  const buildLevels = (p: PowerProfile): Quality[] =>
+    fixedQuality
+      ? (() => {
+          const pr = opts.pixelRatio ?? Math.min(globalThis.devicePixelRatio ?? 1, 2);
+          const half = opts.ink === 'half';
+          // The drawing is made at 2 device pixels per CSS pixel at least (as the spike did) and averaged
+          // down: that is what makes the colour edges under the ink smooth. Half-resolution ink skips it.
+          return [{ pixelRatio: pr, superSample: half || pr >= 1.5 ? 1 : 2, halfInk: half } as Quality];
+        })()
+      : qualityLevels(globalThis.devicePixelRatio ?? 1, {
+          maxPixelRatio: p.maxPixelRatio,
+          allowSuperSample: p.allowSuperSample,
+          preferHalfInk: p.preferHalfInk,
+        });
+  let levels: Quality[] = buildLevels(power);
   let level = 0;
   let pixelRatio = levels[0]!.pixelRatio;
   let superSample = levels[0]!.superSample;
@@ -265,12 +274,17 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
   };
 
   // Grounding: the town's heights from straight above, and the shade baked from them (shaders/ground.ts).
-  // A soft shade: phones bake it smaller whatever their level.
-  const groundSize = phone || halfInk ? 512 : 1024;
-  const heightRT = new THREE.WebGLRenderTarget(groundSize, groundSize, { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, depthBuffer: true, stencilBuffer: false, generateMipmaps: false });
-  heightRT.depthTexture = new THREE.DepthTexture(groundSize, groundSize, THREE.UnsignedIntType);
-  // The shade is soft, so it is baked at half the size: a quarter of the work each time it is redrawn.
-  const shadeRT = new THREE.WebGLRenderTarget(groundSize / 2, groundSize / 2, { type: THREE.UnsignedByteType, format: THREE.RGBAFormat, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false, generateMipmaps: false, colorSpace: THREE.NoColorSpace });
+  // A soft shade: phones and power-saving profiles bake it smaller.
+  const desiredGroundSize = (): number => Math.min(phone || halfInk ? 512 : 1024, power.groundSizeCap);
+  const makeGroundTargets = (size: number): { heightRT: THREE.WebGLRenderTarget; shadeRT: THREE.WebGLRenderTarget } => {
+    const h = new THREE.WebGLRenderTarget(size, size, { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, depthBuffer: true, stencilBuffer: false, generateMipmaps: false });
+    h.depthTexture = new THREE.DepthTexture(size, size, THREE.UnsignedIntType);
+    // The shade is soft, so it is baked at half the size: a quarter of the work each time it is redrawn.
+    const s = new THREE.WebGLRenderTarget(size / 2, size / 2, { type: THREE.UnsignedByteType, format: THREE.RGBAFormat, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false, generateMipmaps: false, colorSpace: THREE.NoColorSpace });
+    return { heightRT: h, shadeRT: s };
+  };
+  let groundSize = desiredGroundSize();
+  let { heightRT, shadeRT } = makeGroundTargets(groundSize);
 
   // ── data textures ────────────────────────────────────────────────────────
   const slots = new SlotTable();
@@ -435,8 +449,10 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
     colorWrite: false,
   });
   const toLight = Math.hypot(LIGHT[0], LIGHT[2]);
+  const shadeDefines = (): Record<string, number> => (power.fastShade ? { SHADE_16: 1 } : {});
   const shadeMaterial = new THREE.RawShaderMaterial({
     glslVersion: THREE.GLSL3,
+    defines: shadeDefines(),
     vertexShader: screenVertex,
     fragmentShader: shadeFragment,
     uniforms: {
@@ -534,13 +550,21 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
       depthTest: false,
       depthWrite: false,
     });
-  const compositeDefines = (): Record<string, number> => (halfInk ? { INK_TEX: 1 } : superSample > 1 ? { FINE_DEPTH: 1 } : {});
+  const compositeDefines = (): Record<string, number> => ({
+    ...(halfInk ? { INK_TEX: 1 } : superSample > 1 ? { FINE_DEPTH: 1 } : {}),
+    ...(power.fastInk ? { INK_2TAP: 1 } : {}),
+    ...(power.fastHalo ? { HALO_FAST: 1 } : {}),
+  });
   const compositeMaterial = post(compositeDefines());
   // The half-resolution ink mask shares the uniforms but has its own target size.
   const inkUniforms = { ...compositeUniforms, uOut: { value: new THREE.Vector2(1, 1) }, uPR: { value: 1 } };
+  const inkDefines = (): Record<string, number> => ({
+    INK_ONLY: 1,
+    ...(power.fastInk ? { INK_2TAP: 1 } : {}),
+  });
   const inkMaterial = new THREE.RawShaderMaterial({
     glslVersion: THREE.GLSL3,
-    defines: { INK_ONLY: 1 },
+    defines: inkDefines(),
     vertexShader: screenVertex,
     fragmentShader: compositeFragment,
     uniforms: inkUniforms,
@@ -689,6 +713,8 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
   mapCamera.updateMatrixWorld(true);
   let groundStale = true;
   let groundAge = 0;
+  let groundBakes = 0;
+  let lastGroundAt = -Infinity;
   const postCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
   const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, CAMERA_NEAR, CAMERA_FAR);
   camera.matrixAutoUpdate = false;
@@ -854,23 +880,60 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
     }
     if (halfInk) inkTarget().setSize(Math.max(1, w >> 1), Math.max(1, h >> 1));
   };
+  const sameDefines = (a: Record<string, unknown> | undefined, b: Record<string, unknown>): boolean => {
+    const ka = Object.keys(a ?? {});
+    const kb = Object.keys(b);
+    if (ka.length !== kb.length) return false;
+    for (const k of kb) if ((a ?? {})[k] !== b[k]) return false;
+    return true;
+  };
+  const syncPowerShaders = (): void => {
+    const nextComp = compositeDefines();
+    if (!sameDefines(compositeMaterial.defines, nextComp)) {
+      compositeMaterial.defines = nextComp;
+      compositeMaterial.needsUpdate = true;
+      if (persp) {
+        persp.composite.defines = { ...nextComp, PERSP: 1, ...(revz ? { REVZ: 1 } : {}) };
+        persp.composite.needsUpdate = true;
+      }
+    }
+    const nextInk = inkDefines();
+    if (!sameDefines(inkMaterial.defines, nextInk)) {
+      inkMaterial.defines = nextInk;
+      inkMaterial.needsUpdate = true;
+      if (persp?.ink) {
+        persp.ink.defines = { ...nextInk, PERSP: 1, ...(revz ? { REVZ: 1 } : {}) };
+        persp.ink.needsUpdate = true;
+      }
+    }
+    const nextShade = shadeDefines();
+    if (!sameDefines(shadeMaterial.defines, nextShade)) {
+      shadeMaterial.defines = nextShade;
+      shadeMaterial.needsUpdate = true;
+      groundStale = true;
+    }
+  };
+  const syncGroundSize = (): void => {
+    const nextSize = desiredGroundSize();
+    if (nextSize === groundSize) return;
+    heightRT.depthTexture?.dispose();
+    heightRT.dispose();
+    shadeRT.dispose();
+    groundSize = nextSize;
+    ({ heightRT, shadeRT } = makeGroundTargets(groundSize));
+    surfaceUniforms.tHeight.value = heightRT.depthTexture as THREE.Texture;
+    surfaceUniforms.tShade.value = shadeRT.texture as THREE.Texture;
+    groundStale = true;
+  };
   /** Changes how sharp the page is drawn: the targets are resized, the composite recompiled if it must be. */
   const applyQuality = (q: Quality): void => {
-    const shader = q.halfInk !== halfInk || q.superSample > 1 !== superSample > 1;
     pixelRatio = q.pixelRatio;
     superSample = q.superSample;
     halfInk = q.halfInk;
     renderer.setPixelRatio(pixelRatio);
     renderer.setSize(width, height, false);
     resizeTargets();
-    if (shader) {
-      compositeMaterial.defines = compositeDefines();
-      compositeMaterial.needsUpdate = true;
-      if (persp) {
-        persp.composite.defines = { ...compositeMaterial.defines, PERSP: 1, ...(revz ? { REVZ: 1 } : {}) };
-        persp.composite.needsUpdate = true;
-      }
-    }
+    syncPowerShaders();
   };
 
   // ── building geometry ────────────────────────────────────────────────────
@@ -1262,7 +1325,15 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
   };
   let colorsAt = -1;
 
-  const updateWind = (signals: Signals): void => {
+  let windUploads = 0;
+  let lastWindAt = -Infinity;
+  let lastWindSeconds = Number.NaN;
+  const updateWind = (signals: Signals, now: number): void => {
+    const sec = signals.time.seconds;
+    if (windUploads > 0) {
+      if (sec === lastWindSeconds) return;
+      if (power.windIntervalMs > 0 && now - lastWindAt < power.windIntervalMs) return;
+    }
     const size = SIZE_X + WIND_MARGIN * 2;
     for (let j = 0; j < WIND_TEXELS; j++) {
       for (let i = 0; i < WIND_TEXELS; i++) {
@@ -1274,6 +1345,9 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
       }
     }
     windTex.needsUpdate = true;
+    lastWindAt = now;
+    lastWindSeconds = sec;
+    windUploads++;
   };
 
   applyCamera();
@@ -1522,6 +1596,13 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
       level = to;
       applyQuality(levels[to]!);
     },
+    setPower(next) {
+      power = next;
+      if (!fixedQuality) levels = buildLevels(power);
+      level = 0;
+      applyQuality(levels[0]!);
+      syncGroundSize();
+    },
     getEyeCamera() {
       return eyePose ? { ...eyePose, eye: [eyePose.eye[0], eyePose.eye[1], eyePose.eye[2]] } : null;
     },
@@ -1733,7 +1814,8 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
       }
 
       drawSeen();
-      updateWind(signals);
+      const frameNow = performance.now();
+      updateWind(signals, frameNow);
       if (slots.generation !== slotGeneration) {
         slotGeneration = slots.generation;
         slotTex.dispose();
@@ -1772,12 +1854,20 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
       groundAge++;
       if (rebuilt) groundStale = true;
       else if (slots.urgent && groundAge >= 2) groundStale = true;
-      else if (slots.moved && groundAge >= GROUND_ITEMS) groundStale = true;
+      else if (slots.moved) {
+        if (power.groundIntervalMs > 0) {
+          if (frameNow - lastGroundAt >= power.groundIntervalMs) groundStale = true;
+        } else if (groundAge >= GROUND_ITEMS) {
+          groundStale = true;
+        }
+      }
       if (groundStale && LOOK.ground > 0) {
         groundStale = false;
         slots.moved = false;
         slots.urgent = false;
         groundAge = 0;
+        lastGroundAt = frameNow;
+        groundBakes++;
         const shown = moverPools.map((p) => p.mesh.visible);
         paperMesh.visible = false;
         for (const p of moverPools) p.mesh.visible = false;
@@ -1849,7 +1939,7 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
     },
 
     stats(): ViewStats {
-      return { drawCalls, triangles, rebuildMs, rebuild: { ...lastSpent }, pending: pending.size };
+      return { drawCalls, triangles, rebuildMs, rebuild: { ...lastSpent }, pending: pending.size, groundBakes, windUploads };
     },
     pending: () => pending.size,
     spreadMs: () => spreadMs,

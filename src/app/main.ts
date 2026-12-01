@@ -37,7 +37,9 @@ import { applyCalendar } from '@/life/season';
 import { createSignals, type TownSignals } from '@/life/signals';
 import { createTownView, type CameraPose } from '@/render/index';
 import { columnTops, fitTops } from '@/render/camera';
-import { createGovernor, deviceLevel, startLevel } from '@/render/quality';
+import { createFramePacer, defaultPowerMode, isPowerMode, POWER_KEY, powerProfile, type PowerMode } from '@/render/power';
+import { createGovernor, deviceLevel, startLevel, type Governor } from '@/render/quality';
+import { resumeSharedAudio, suspendSharedAudio } from '@/life/sound/context';
 import { createPace } from './pace';
 import type { ShapePlan } from '@/resolve/plan';
 import { buildScenario, scenarioResolveOptions, type CameraSpec, type Scenario } from '@/scenario';
@@ -127,11 +129,26 @@ if (shared?.ok) {
 }
 
 // ── device settings ──────────────────────────────────────────────────────
+const automated = (navigator as { webdriver?: boolean }).webdriver === true;
 const inkParam = params.get('ink');
 const densityParam = Number(params.get('density'));
 const density = densityParam === 1 || densityParam === 2 || densityParam === 3 ? densityParam : undefined;
 /** The town with the decoration density (rule tiers) asked for in the URL, if any. */
 const tiered = (s: GameStart): GameStart => (density === undefined ? s : { ...s, resolve: { ...s.resolve, maxTier: density } });
+
+// ── power & thermal tier (src/render/power.ts) ───────────────────────────
+const powerParam = params.get('power');
+const savedPower = storage()?.getItem(POWER_KEY);
+let powerMode: PowerMode = isPowerMode(powerParam)
+  ? powerParam
+  : isPowerMode(savedPower)
+    ? savedPower
+    : defaultPowerMode(automated);
+const fpsParam = Number(params.get('fps'));
+const fpsOverride = params.has('fps') && Number.isFinite(fpsParam) && fpsParam > 0 ? fpsParam : null;
+const phone = isPhone();
+let currentPowerProfile = powerProfile(powerMode, phone);
+const pacer = createFramePacer(currentPowerProfile, fpsOverride);
 
 // ── the parts ────────────────────────────────────────────────────────────
 const canvas = document.getElementById('town') as HTMLCanvasElement;
@@ -140,6 +157,7 @@ const drawParam = params.get('draw');
 const view = createTownView(canvas, {
   ink: inkParam === 'full' || inkParam === 'half' ? inkParam : 'auto',
   ...(drawParam === 'packed' || drawParam === 'plain' ? { packed: drawParam === 'packed' } : {}),
+  power: currentPowerProfile,
 });
 let signals: TownSignals = createSignals(start.world.seed);
 applyCalendar(signals, params.get('season') ?? scn?.season, params.get('weather') ?? scn?.weather, params.get('settle') === '1' || (scn !== undefined && (scn.season !== undefined || scn.weather !== undefined)));
@@ -330,6 +348,8 @@ ui = createInterface({
       }
     },
   },
+  power: () => powerMode,
+  setPower: (next) => setPowerMode(next),
   time: {
     get holding() {
       return signals.holding;
@@ -445,50 +465,169 @@ if (shared && !shared.ok) {
 }
 
 window.addEventListener('pagehide', () => autosave.flush());
-document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden') leaving();
+
+// ── focus & activity tracking (adaptive frame pacing) ────────────────────
+let focused = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
+if (!focused) pacer.touch(-Infinity);
+window.addEventListener('focus', () => {
+  focused = true;
+  pacer.touch(performance.now());
 });
+window.addEventListener('blur', () => {
+  focused = false;
+  pacer.touch(-Infinity);
+});
+const touchActivity = (): void => {
+  pacer.touch(performance.now());
+};
+window.addEventListener('pointerdown', touchActivity, { passive: true });
+window.addEventListener(
+  'pointermove',
+  (e) => {
+    if (e.buttons > 0 || e.pointerType === 'touch') pacer.touch(performance.now());
+  },
+  { passive: true },
+);
+window.addEventListener('wheel', touchActivity, { passive: true });
+window.addEventListener('touchstart', touchActivity, { passive: true });
+window.addEventListener('touchmove', touchActivity, { passive: true });
+window.addEventListener('keydown', touchActivity, { passive: true });
 
 // ── how sharp ────────────────────────────────────────────────────────────
 const qualityParam = params.get('quality');
-const levelCount = view.quality?.().levels.length ?? 1;
-const automated = (navigator as { webdriver?: boolean }).webdriver === true;
-if (qualityParam !== null && qualityParam !== 'auto') view.setQuality?.(Number(qualityParam) | 0);
-const governed = levelCount > 1 && (qualityParam === 'auto' || (qualityParam === null && !automated));
 // Where it starts: a big screen that would be drawn at four times its pixels starts a step down
 // (startLevel), a device that says it is a weak one lower (deviceLevel), and a browser that has been
 // here before where it ended up last time (the governor tries a step up when frames are fast).
 // ('lc:quality' remembered levels that a frame-rate cap or a passing stall had sent a device to: not read any more.)
 const QUALITY_KEY = 'lc:quality.2';
-const qualities = view.quality?.().levels ?? [];
-/** Levels differ by screen: a level is remembered for this many of them at this pixel ratio. */
-const qualityScreen = `${levelCount}@${window.devicePixelRatio}`;
-function rememberedLevel(): number {
-  const [screen, level] = (storage()?.getItem(QUALITY_KEY) ?? '').split(':');
-  return screen === qualityScreen ? Number(level) | 0 : 0;
-}
-const firstLevel = governed
-  ? Math.max(
+let qualities: { pixelRatio: number; superSample: number; halfInk: boolean; rough?: true }[] = [];
+/** Levels differ by power mode and screen: a level is remembered for this mode and pixel ratio. */
+let qualityScreen = '';
+let governor: Governor | null = null;
+
+function setupQuality(useRemembered: boolean): void {
+  qualities = view.quality?.().levels ?? [];
+  const levelCount = qualities.length || 1;
+  qualityScreen = `${powerMode}-${levelCount}@${window.devicePixelRatio}`;
+  if (qualityParam !== null && qualityParam !== 'auto') {
+    const pinned = Math.max(0, Math.min(levelCount - 1, Number(qualityParam) | 0));
+    view.setQuality?.(pinned);
+    setLifeLow(qualities[pinned]?.rough === true);
+    governor = null;
+    return;
+  }
+  const governed = levelCount > 1 && (qualityParam === 'auto' || (qualityParam === null && !automated));
+  let firstLevel = 0;
+  if (governed) {
+    let remembered = 0;
+    if (useRemembered) {
+      const [screen, level] = (storage()?.getItem(QUALITY_KEY) ?? '').split(':');
+      if (screen === qualityScreen) remembered = Math.max(0, Math.min(levelCount - 1, Number(level) | 0));
+    }
+    firstLevel = Math.max(
       startLevel(qualities, canvas.clientWidth || window.innerWidth, canvas.clientHeight || window.innerHeight),
       deviceLevel(qualities, { gpu, memory: (navigator as { deviceMemory?: number }).deviceMemory }),
-      rememberedLevel(),
-    )
-  : 0;
-if (firstLevel > 0) view.setQuality?.(firstLevel);
-setLifeLow(qualities[firstLevel]?.rough === true);
-const governor = governed ? createGovernor(levelCount, firstLevel, (i) => qualities[i]?.rough === true) : null;
-let lastPose = '';
+      remembered,
+    );
+  }
+  if (firstLevel > 0) view.setQuality?.(firstLevel);
+  setLifeLow(qualities[firstLevel]?.rough === true);
+  governor = governed ? createGovernor(levelCount, firstLevel, (i) => qualities[i]?.rough === true) : null;
+}
+
+function setPowerMode(next: PowerMode): void {
+  if (!isPowerMode(next)) return;
+  powerMode = next;
+  try {
+    storage()?.setItem(POWER_KEY, next);
+  } catch {
+    // Storage full or refused: the choice lasts until the page closes.
+  }
+  currentPowerProfile = powerProfile(next, phone);
+  view.setPower?.(currentPowerProfile);
+  pacer.setProfile(currentPowerProfile);
+  pacer.touch(performance.now());
+  busyFrames = BUSY_FRAMES;
+  setupQuality(false);
+}
+
+setupQuality(true);
+
+let lastCamYaw = NaN;
+let lastCamPitch = NaN;
+let lastCamZoom = NaN;
+let lastCamTx = NaN;
+let lastCamTy = NaN;
+let lastCamTz = NaN;
 
 // ── the frame loop ───────────────────────────────────────────────────────
+let rafId: number | null = null;
 let last = performance.now();
+
+function startLoop(): void {
+  if (rafId !== null) return;
+  last = performance.now();
+  pacer.reset(last);
+  if (focused) pacer.touch(last);
+  else pacer.touch(-Infinity);
+  rafId = requestAnimationFrame(frame);
+}
+
+function stopLoop(): void {
+  if (rafId === null) return;
+  cancelAnimationFrame(rafId);
+  rafId = null;
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') {
+    stopLoop();
+    leaving();
+    suspendSharedAudio();
+  } else if (document.visibilityState === 'visible') {
+    resumeSharedAudio();
+    startLoop();
+  }
+});
+
 function frame(now: number): void {
+  rafId = null;
+  if (document.visibilityState === 'hidden') return;
+
+  const cam = view.getCamera();
+  const camMoved =
+    cam.yaw !== lastCamYaw ||
+    cam.pitch !== lastCamPitch ||
+    cam.zoom !== lastCamZoom ||
+    cam.target[0] !== lastCamTx ||
+    cam.target[1] !== lastCamTy ||
+    cam.target[2] !== lastCamTz;
+  const moving = camMoved || (ui?.fly.active ?? false);
+  const active =
+    moving ||
+    (ui?.growth.active ?? false) ||
+    mischief.busy ||
+    loaderDue ||
+    (view.pending?.() ?? 0) > 0;
+
+  if (!focused && !active) pacer.touch(-Infinity);
+
+  if (!pacer.shouldDraw(now, active)) {
+    rafId = requestAnimationFrame(frame);
+    return;
+  }
+
+  lastCamYaw = cam.yaw;
+  lastCamPitch = cam.pitch;
+  lastCamZoom = cam.zoom;
+  lastCamTx = cam.target[0];
+  lastCamTy = cam.target[1];
+  lastCamTz = cam.target[2];
+
   const real = Math.min(0.1, Math.max(0, (now - last) / 1000));
   if (governor) {
-    // A change of sharpness waits for the picture to be moving, where it does not show.
-    const c = view.getCamera();
-    const pose = `${c.yaw}|${c.pitch}|${c.zoom}|${c.target.join(',')}`;
-    const moving = pose !== lastPose || (ui?.fly.active ?? false);
-    lastPose = pose;
+    // Keep governor thresholds aligned with intentional frame pacing so 30/20fps idle never downgrades quality.
+    governor.setTargetFrameMs?.(pacer.targetIntervalMs(now, active));
     // A frame that built some of what mischief left waiting is judged without that work (a few ms, held to a
     // budget): it was left out altogether, and a fire lasts minutes, every frame of it with rebuilds waiting,
     // so a view too sharp to draw all those flames and ruins stayed too sharp until the fire was out.
@@ -536,8 +675,8 @@ function frame(now: number): void {
   // Flames turn to whichever eye draws: fly mode's while flying (its pitch is above the horizon, the
   // orbit camera's below it).
   const eye = view.getEyeCamera();
-  const cam = view.getCamera();
-  mischief.camera = eye ? { yaw: eye.yaw, pitch: -eye.pitch } : { yaw: cam.yaw, pitch: cam.pitch };
+  const orbit = view.getCamera();
+  mischief.camera = eye ? { yaw: eye.yaw, pitch: -eye.pitch } : { yaw: orbit.yaw, pitch: orbit.pitch };
   // A frame that dressed the town makes no mischief edit (the two heavy jobs do not share a frame).
   mischief.holdEdits = ready !== null;
   life.update(dt);
@@ -560,9 +699,9 @@ function frame(now: number): void {
     const v = statsWatch.update(performance.now());
     if (v) (statsStrip ??= createStatsStrip(ui.el)).show(v);
   }
-  requestAnimationFrame(frame);
+  rafId = requestAnimationFrame(frame);
 }
-requestAnimationFrame(frame);
+if (document.visibilityState !== 'hidden') startLoop();
 
 declare global {
   interface Window {
@@ -589,4 +728,7 @@ window.__lc = {
   music,
   /** How sharp the page is drawn: the level in use and the levels (src/render/quality.ts). */
   quality: () => view.quality?.() ?? null,
+  /** Active thermal/power tier (`eco` | `balanced` | `ultra`) and runtime switcher (src/render/power.ts). */
+  power: () => powerMode,
+  setPower: setPowerMode,
 };
