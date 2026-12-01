@@ -13,8 +13,8 @@
 //
 // What is remembered is its own localStorage key (lc:dots), never part of a town.
 
-export type DotId = 'almanac' | 'fly' | 'mischief' | 'grow' | 'forum';
-export const DOT_IDS: readonly DotId[] = ['almanac', 'fly', 'mischief', 'grow', 'forum'];
+export type DotId = 'almanac' | 'fly' | 'mischief' | 'grow';
+export const DOT_IDS: readonly DotId[] = ['almanac', 'fly', 'mischief', 'grow'];
 
 export interface DotsState {
   /** The player has placed a first piece (or the tutorial's place step is over): dots may show. */
@@ -28,7 +28,7 @@ export interface DotsState {
 export type DotsEvent =
   /** A piece placed by hand, or the tutorial's place step is over. */
   | { type: 'ready' }
-  /** The player used a thing (opened the Almanac, flew, opened the Mischief drawer, chose Grow a town, opened Global Village). */
+  /** The player used a thing (opened the Almanac, flew, opened the Mischief drawer, chose Grow a town). */
   | { type: 'used'; id: DotId }
   /** A building was unlocked for the first time (while the Almanac was closed). */
   | { type: 'unlocked' };
@@ -77,8 +77,6 @@ export function saveDots(s: DotsState): string {
 
 /** This thing carries a dot now (the page may still hide it for a moment: a town growing, the hand on show). */
 export function dotted(s: DotsState, id: DotId): boolean {
-  // Global Village's dot is there from the first moment (Derek, 2026-11-27), not only once a piece is placed.
-  if (id === 'forum') return !s.used.has(id);
   if (!s.ready) return false;
   return !s.used.has(id) || (id === 'almanac' && s.unlocked);
 }

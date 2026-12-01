@@ -16,7 +16,6 @@ import { BUILDING_GROUPS, collectable, progress } from '@/guide/collection';
 import { ENTRIES, GROUPS, type GuideEntry } from '@/guide/entries';
 import { mischiefGuideSection } from './mischief';
 import { contentsOf, holds, propsOf, type TownContents } from '@/guide/proof';
-import { track } from '@/app/analytics';
 import { t } from '@/i18n';
 import type { DressingPlan, ShapePlan } from '@/resolve/plan';
 import { el, iconButton } from './dom';
@@ -201,7 +200,6 @@ export function createGuide(host: GuideHost): Guide {
     },
     open() {
       if (api.isOpen) return;
-      track('guide_opened');
       panel.removeAttribute('hidden');
       panel.parentElement?.classList.add('lc-guide-open');
       panel.style.translate = '';

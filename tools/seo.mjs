@@ -4,7 +4,7 @@
 // Writes the pages search engines read into a built site (tools/seo/site.ts says what and why):
 // /about/, /guide/, /guide/<id>/ for every guide entry, each in every language the game speaks (and the
 // game's own page as /<lang>/index.html), /404.html and /sitemap.xml.
-// tools/deploy-pages.sh runs it on every deploy, after `vite build`.
+// Run after `vite build` to populate static SEO pages and sitemap.xml.
 
 import fs from 'node:fs';
 import path from 'node:path';

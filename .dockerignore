@@ -1,4 +1,0 @@
-# The only container built from this repo is the forum server's (server/Dockerfile), and all it
-# takes is the one built file.
-*
-!server/dist/forum.mjs

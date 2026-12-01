@@ -4,4 +4,4 @@ User-agent: *
 Allow: /
 Disallow: /gallery/
 
-Sitemap: https://littlecity.io/sitemap.xml
+Sitemap: https://lcity.pingyuan.org/sitemap.xml

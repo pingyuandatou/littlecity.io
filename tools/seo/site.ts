@@ -1,6 +1,6 @@
-// The pages search engines and link previews read (npm run seo, run by tools/deploy-pages.sh after the build).
+// The pages search engines and link previews read (npm run seo).
 //
-// The game itself is one canvas: a crawler that opens littlecity.io finds a title and nothing to
+// The game itself is one canvas: a crawler that opens lcity.pingyuan.org finds a title and nothing to
 // read. So the build also writes plain HTML pages with no script at all:
 //
 //   /about/              what Little City is, how it plays, the kinds of town, questions people ask
@@ -27,10 +27,8 @@ import { collectable } from '@/guide/collection';
 import { ENTRIES, GROUPS, type GuideEntry, type GuideGroup } from '@/guide/entries';
 import { currentLang, langPath, LANGS, setLanguage, t, type Lang, type Table } from '@/i18n';
 
-export const ORIGIN = 'https://littlecity.io';
+export const ORIGIN = 'https://lcity.pingyuan.org';
 export const NAME = 'Little City';
-/** Who made the game: named as its author on every page and in the structured data. */
-export const CREATOR = 'Derek Yao';
 /** The one-sentence pitch: the page description and the start of every page about the game. */
 export const pitch = (): string => t('A hand-drawn town diorama builder, free in your browser. Place a few blocks, watch them turn into a town, then watch it come to life.');
 const tagline = (): string => t('a hand-drawn town diorama builder');
@@ -164,8 +162,7 @@ function page(s: Shell): string {
 <title>${esc(s.title)}</title>
 <meta name="description" content="${esc(s.description)}">
 <link rel="canonical" href="${address}">
-${s.single ? '' : `${alternates(s.key)}\n`}<meta name="author" content="${CREATOR}">
-<meta name="theme-color" content="#f2ede3">
+${s.single ? '' : `${alternates(s.key)}\n`}<meta name="theme-color" content="#f2ede3">
 <meta property="og:type" content="${s.type ?? 'website'}">
 <meta property="og:site_name" content="${NAME}">
 <meta property="og:locale" content="${OG_LOCALE[lang]}">
@@ -194,7 +191,7 @@ ${s.data.map((d) => `<script type="application/ld+json">${ld(d)}</script>`).join
 ${s.body.trim()}
 </main>
 <footer>
-<p>${t('<strong>Little City</strong> is a hand-drawn town diorama builder by Derek Yao. Free, in your browser, on a computer or a phone.')} <a href="${home}">${esc(t('Play now'))}</a> · <a href="${here('/about/')}">${esc(t('About the game'))}</a> · <a href="${here('/guide/')}">${esc(t('The almanac'))}</a></p>
+<p>${t('<strong>Little City</strong> is a hand-drawn town diorama builder. Free, in your browser, on a computer or a phone.')} <a href="${home}">${esc(t('Play now'))}</a> · <a href="${here('/about/')}">${esc(t('About the game'))}</a> · <a href="${here('/guide/')}">${esc(t('The almanac'))}</a></p>
 </footer>
 </body>
 </html>
@@ -220,15 +217,8 @@ export function gameData(): Record<string, unknown> {
     isAccessibleForFree: true,
     inLanguage: LANGS.map((l) => HREFLANG[l]),
     offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD', availability: 'https://schema.org/InStock' },
-    author: creator(),
-    creator: creator(),
-    publisher: creator(),
     trailer: trailer(),
   };
-}
-
-function creator(): Record<string, unknown> {
-  return { '@type': 'Person', '@id': `${ORIGIN}/#creator`, name: CREATOR };
 }
 
 /** The trailer (public/preview.mp4, 58 s). Shown as the main thing at the top of /about/, so Google can index it there. */
@@ -237,7 +227,7 @@ export function trailer(): Record<string, unknown> {
     '@type': 'VideoObject',
     '@id': `${ORIGIN}/about/#trailer`,
     name: t('Little City trailer: a hand-drawn town diorama builder'),
-    description: t('A drone flies in from the sea over a hand-drawn island town in Little City: under the washing lines, through the square where a wedding is on, and out over the quay. Little City is a hand-drawn town diorama builder by Derek Yao.'),
+    description: t('A drone flies in from the sea over a hand-drawn island town in Little City: under the washing lines, through the square where a wedding is on, and out over the quay. Little City is a hand-drawn town diorama builder.'),
     thumbnailUrl: [`${ORIGIN}/og.jpg`],
     contentUrl: `${ORIGIN}/preview.mp4`,
     embedUrl: `${ORIGIN}/about/`,
@@ -245,8 +235,6 @@ export function trailer(): Record<string, unknown> {
     duration: 'PT58S',
     width: 1280,
     height: 720,
-    author: creator(),
-    publisher: creator(),
   };
 }
 
@@ -257,9 +245,8 @@ export function siteData(): Record<string, unknown> {
     '@type': 'WebSite',
     '@id': `${ORIGIN}/#site`,
     name: NAME,
-    alternateName: ['littlecity.io', 'Little City game', 'Little City city builder'],
+    alternateName: ['lcity.pingyuan.org', 'Little City game', 'Little City city builder'],
     url: `${ORIGIN}/`,
-    creator: creator(),
   };
 }
 
@@ -280,7 +267,6 @@ function tile(e: GuideEntry): string {
 /** The questions on the about page, answered from what the game really does. */
 export function faq(): [q: string, a: string][] {
   return [
-    [t('Who made Little City?'), `${CREATOR}.`],
     [t('Is it free?'), t('Yes. It runs in your browser: nothing to download, no account.')],
     [t('Does it work on a phone?'), t('Yes, on iPhone, iPad and Android as well as on a computer.')],
     [t('Does my town save?'), t('Yes, by itself, in your browser. You can also share a town as a link, or save it as a postcard.')],
@@ -327,7 +313,7 @@ export function aboutPage(): SitePage {
     priority: 0.9,
     images: [{ url: `${ORIGIN}/og.jpg`, title: `${NAME}: ${tagline()}` }],
     html: page({
-      title: t('About Little City: a tiny, hand-drawn town diorama by Derek Yao'),
+      title: t('About Little City: a tiny, hand-drawn town diorama'),
       description: clip(pitch(), 160),
       key: '/about/',
       body,
@@ -449,7 +435,7 @@ export function notFoundPage(): SitePage {
 <p><a href="/guide/">The almanac</a> · <a href="/about/">About the game</a></p>
 `;
   const html = page({ title: `Not found | ${NAME}`, description: pitch(), key: '/404.html', body, data: [], single: true }).replace(
-    '<link rel="canonical" href="https://littlecity.io/404.html">',
+    `<link rel="canonical" href="${ORIGIN}/404.html">`,
     '<meta name="robots" content="noindex">',
   );
   return { file: '404.html', url: null, key: '/404.html', lang: 'en', priority: 0, images: [], html };
@@ -464,7 +450,7 @@ export function homeAbout(): string {
       <p>${esc(pitch())}</p>
       <p>${esc(t('A house beside a tall tower becomes a chapel. Four blocks stacked by the sea become a lighthouse. Then people move in: the miller carries flour to the bakery, boats go out for fish, and some days there\'s a market or a wedding on the square. The seasons turn and the lamps come on at dusk.'))}</p>
       <p>${esc(t('Or grow a whole town on a new island, a harbour town, a castle town or a farming village, and just watch it.'))}</p>
-      <p>${esc(t('Works on computers, iPhone, iPad and Android. Made by Derek Yao.'))}</p>
+      <p>${esc(t('Works on computers, iPhone, iPad and Android.'))}</p>
       <nav><a href="${here('/about/')}" tabindex="-1">${esc(t('About Little City'))}</a> · <a href="${here('/guide/')}" tabindex="-1">${esc(t('The almanac: every special building and how to get it'))}</a></nav>
     </main>`;
 }

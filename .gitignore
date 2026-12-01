@@ -9,4 +9,3 @@ playwright-report/
 .vite/
 .DS_Store
 *.log
-server/dist/

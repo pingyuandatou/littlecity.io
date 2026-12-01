@@ -1,6 +1,6 @@
 # Little City
 
-> A hand-drawn city builder in your browser, made by Derek Yao: a town diorama builder. Place a few blocks, watch them turn into a town, then watch it come to life. Free at https://littlecity.io.
+> A hand-drawn city builder in your browser: a town diorama builder. Place a few blocks, watch them turn into a town, then watch it come to life. Free at https://lcity.pingyuan.org.
 
 Little City is a small town-building game drawn in ink and pencil, something like a snow globe you build yourself. It runs in any web browser, on a computer, iPhone, iPad or Android phone.
 
@@ -11,6 +11,6 @@ Little City is a small town-building game drawn in ink and pencil, something lik
 
 ## Pages
 
-- [Play Little City](https://littlecity.io/): the game
-- [About Little City](https://littlecity.io/about/): what it is, with the trailer
-- [The guide](https://littlecity.io/guide/): every special building and event, and how to get it
+- [Play Little City](https://lcity.pingyuan.org/): the game
+- [About Little City](https://lcity.pingyuan.org/about/): what it is, with the trailer
+- [The guide](https://lcity.pingyuan.org/guide/): every special building and event, and how to get it

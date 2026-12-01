@@ -11,7 +11,6 @@
 // Owner: Interface.
 
 import type { Vec3 } from '@/core/mat4';
-import { track } from '@/app/analytics';
 import { t } from '@/i18n';
 import type { TownView } from '@/render/api';
 import { el } from './dom';
@@ -81,7 +80,6 @@ export function createTutorial(host: TutorialHost): Tutorial {
   let piece: Vec3 | null = null;
   let since = LOOK_EVERY;
   let words = '';
-  let started = performance.now();
   let shownAt = '';
 
   const remember = (): void => {
@@ -96,12 +94,6 @@ export function createTutorial(host: TutorialHost): Tutorial {
     const was = state;
     const { state: next, news } = stepTutorial(state, e);
     state = next;
-    if (news === 'shown') {
-      started = performance.now();
-      track('tutorial_shown', { step: state.step, touch: host.touch() });
-    } else if (news) {
-      track('tutorial_step', { step: news, from: was.step, seconds: Math.round((performance.now() - started) / 1000), touch: host.touch() });
-    }
     if (news && news !== 'shown') remember();
     if (state.step !== was.step) {
       spot = null;

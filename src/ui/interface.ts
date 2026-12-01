@@ -23,11 +23,9 @@ import { holdYear, type SeasonHold, type WeatherHold } from '@/life/season';
 import { partPhases } from '@/life/signals';
 import { createSlider, type SliderStop } from './slider';
 import type { CameraPose, Ghost, TownView } from '@/render/api';
-import { builtByHand, refused, tally, track, watchGrowth } from '@/app/analytics';
 import type { Game } from '@/app/game';
 import { brushAt, copyLook, landColumn, levelSteps, lineCells, planErase, planUse, treeSwap, type ActionContext, type Plan, type ToolState } from './actions';
 import { el, iconButton, installTheme, isCoarsePointer, isPhone, PHONE_QUERY, setIcon } from './dom';
-import { icon } from './icons';
 import { createFeedback, wiggle, type Feedback } from './feedback';
 import { createFly, type FlyMode, type FlyPhase } from './fly';
 import { createGrowth, onlyStartingTrees, type Growth } from './growth';
@@ -42,9 +40,8 @@ import { createGhostPace, ghostFor, ghostForLand, ghostForRun } from './ghost';
 import { createGuide, type Guide } from './guide';
 import { areaCorner, clampLength, createScrollSteps, growthOf, maxLengthOf, planRun, type Run } from './length';
 import { createMarkers } from './markers';
-import { COFFEE_URL, createMenu } from './menu';
+import { createMenu } from './menu';
 import { createTownsSheet, type TownsHost } from './towns';
-import { createForumButton, FORUM_URL, forumGuideSection, type ForumAppHost, type ForumButton } from './forum-button';
 import { faceZone, pickCell, type Pick } from './pick';
 import { allPieceIds, DRAWER_IDS, drawerItems, isLandTool, isMischiefTool, isToolId, paintsRuns, trayItem, type DrawerId, type ItemId } from './pieces';
 import { createMischiefTools, HINTS_KEY as MISCHIEF_HINTS_KEY } from './mischief';
@@ -65,7 +62,7 @@ export interface InterfaceHost {
   view: TownView;
   game: Game;
   /**
-   * The town on screen is somebody else's, being looked at (a share link, a Global Village visit): the
+   * The town on screen is somebody else's, being looked at (a share link): the
    * tutorial hand and the first visit's note keep out of it. Absent: never.
    */
   visiting?(): boolean;
@@ -105,8 +102,6 @@ export interface InterfaceHost {
   parent?: HTMLElement;
   /** The language the game speaks (src/i18n): the one in use, and the player's choice of another. Without it, no menu entry. */
   language?: { current(): Lang; choose(lang: Lang): void };
-  /** Added by Global Village (./forum-button.ts): what the game does for the forum. Without it, or with no VITE_FORUM_URL, no forum. */
-  forum?: ForumAppHost;
 }
 
 export interface Interface {
@@ -119,8 +114,6 @@ export interface Interface {
   readonly guide: Guide;
   /** Fly mode (design section 7, "Fly mode"). main.ts calls fly.frame before each frame is drawn. */
   readonly fly: FlyMode;
-  /** Global Village's button (./forum-button.ts); null where there is no forum (no address in the build, a scenario). */
-  readonly forum: ForumButton | null;
   /** The dressing for the newest world arrived (the guide's ticks for lamps, laundry and parks), and the town it is for. */
   dressed(dressing: DressingPlan, shape?: ShapePlan): void;
   /** L57: glides the camera to look at a place (as Escape glides back to the whole island). */
@@ -338,7 +331,6 @@ export function createInterface(host: InterfaceHost): Interface {
   let handRun = false;
   const handHeld = (): boolean => !tray.state.idle && tray.state.item === 'hand' && !growth.active;
   const undoNow = (): void => {
-    tally('undo');
     if (!mischief.undo() && game.undo()) tutorial.undone();
   };
 
@@ -358,7 +350,6 @@ export function createInterface(host: InterfaceHost): Interface {
       api.sync();
     },
   });
-  watchGrowth(() => growth.active);
   /** The characters grown so far, oldest first: none repeats until all that suit an island have had a turn. */
   let shown: Character[] = [];
   /** Grows a town: the one planned already (a kind the player chose), or the dice's, avoiding those shown. */
@@ -437,22 +428,6 @@ export function createInterface(host: InterfaceHost): Interface {
             return townsHost.open(id);
           },
           newIsland: () => leaveForNewIsland(),
-          // Global Village: the town opened (unless it is the one on screen), then Post my town for it once it is drawn.
-          ...(host.forum && FORUM_URL
-            ? {
-                post(id: string, here: boolean) {
-                  if (!here) {
-                    mischief.undo();
-                    growth.stop();
-                    const reason = townsHost.open(id);
-                    if (reason) return feedback.toast(reason);
-                  }
-                  towns?.close();
-                  if (here) forum?.publish();
-                  else whenDressed(() => forum?.publish());
-                },
-              }
-            : {}),
         },
         (text) => feedback.toast(text),
       )
@@ -460,7 +435,6 @@ export function createInterface(host: InterfaceHost): Interface {
 
   const menu = createMenu({
     growTown(kind) {
-      track('town_grown', { new_island: false, kind: kind ?? 'any' });
       // On the island there is: the dice choose a different kind each time, so asking again is worth it.
       if (!kind) return grow(shown);
       const k = kindsHere();
@@ -468,7 +442,6 @@ export function createInterface(host: InterfaceHost): Interface {
       if (plan) grow(shown, plan);
     },
     growNewIsland(kind, signal) {
-      track('town_grown', { new_island: true, kind: kind ?? 'any' });
       if (!kind) {
         leaveForNewIsland();
         grow(shown);
@@ -487,7 +460,6 @@ export function createInterface(host: InterfaceHost): Interface {
     // A town to leave: anything built, or ground reshaped (what My towns counts as a town worth keeping).
     hasTown: () => (game.world.terrainEdits?.size ?? 0) > 0 || !onlyStartingTrees(game.world, game.terrain),
     newIsland(kind, signal) {
-      track('new_island', { kind: kind ?? 'any' });
       if (!kind) return leaveForNewIsland();
       return inSlices(findIsland(kind, searchStart()), signal).then((found) => {
         if (found) leaveForNewIsland(found.seed);
@@ -498,7 +470,6 @@ export function createInterface(host: InterfaceHost): Interface {
     shareLink: () => void share(),
     postcard: () => void postcard(),
     downloadTown: () => {
-      track('town_downloaded');
       downloadTown(game.world);
     },
     openTownFile: (file) => void openFile(file),
@@ -587,7 +558,6 @@ export function createInterface(host: InterfaceHost): Interface {
       const scale = STAR_PX / (perUnit * FEEDBACK.unlockStarSize);
       celebrate(view.stage, { ...(top && m.structure !== null ? { structure: m.structure } : {}), at, size: top?.size ?? 1, scale });
       unlockNotes.show(m.entry, at);
-      track('building_unlocked', { entry: m.entry.id, role: 'role' in m.entry.proof ? m.entry.proof.role : m.entry.id, group: m.entry.group, built: collector.built.size });
     }
     guide.collectionChanged();
     // Something new in the Almanac: its red dot is back until it is next opened.
@@ -727,87 +697,10 @@ export function createInterface(host: InterfaceHost): Interface {
     fly.el,
     ...(towns ? [towns.el] : []),
   );
-  // Global Village (./forum-button.ts): the pill at the top centre; never in a scenario.
-  const forum: ForumButton | null =
-    host.forum && FORUM_URL && !scenarioPage
-      ? createForumButton({
-          base: FORUM_URL,
-          app: host.forum,
-          storage: store,
-          parent: root,
-          say: (text) => feedback.toast(text),
-          linkBox: (text, link) => feedback.linkBox(text, link),
-          // While the forum is open, the game's toasts and banners wait under it (./forum-button.css).
-          changed: (open) => void root.classList.toggle('lc-forum-open', open),
-        })
-      : null;
-  // After ten pieces put down by hand in a town: "Nice town! Share it with Global Village?" (Derek, 2026-11-27),
-  // once for every town (Derek, 2026-11-30: "on every new town"). A town is known by its island's seed, which
-  // stays the same from the first piece to the last and across reloads; a new island has a new one. Never
-  // over somebody else's town, a town growing, or the forum itself: then it waits for the next piece.
-  const NUDGE_KEY = 'lc:forum-nudge-towns';
-  const NUDGE_AFTER = 10;
-  const NUDGE_KEEP = 200;
-  let nudgedTowns: string[] = ((): string[] => {
-    try {
-      const v = JSON.parse(store?.getItem(NUDGE_KEY) ?? '[]') as unknown;
-      return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').slice(-NUDGE_KEEP) : [];
-    } catch {
-      return [];
-    }
-  })();
-  let handTown = '';
-  let handPieces = 0;
-  const forumNudge = (): void => {
-    if (!forum) return;
-    const town = String(host.game.world.seed);
-    if (town !== handTown) {
-      handTown = town;
-      handPieces = 0;
-    }
-    if (nudgedTowns.includes(town) || ++handPieces < NUDGE_AFTER) return;
-    if ((host.visiting?.() ?? false) || growth.active || fly.active || forum.isOpen || (towns?.isOpen ?? false)) return;
-    nudgedTowns = [...nudgedTowns, town].slice(-NUDGE_KEEP);
-    try {
-      store?.setItem(NUDGE_KEY, JSON.stringify(nudgedTowns));
-    } catch {
-      // No storage: it may ask again for this town next visit.
-    }
-    track('forum_nudge', { action: 'shown' });
-    feedback.banner(t('Nice town! Share it with Global Village?'), [
-      {
-        label: t('Post my town'),
-        primary: true,
-        run() {
-          track('forum_nudge', { action: 'post' });
-          forum.publish();
-        },
-      },
-      { label: t('Maybe later'), run: () => track('forum_nudge', { action: 'later' }) },
-    ]);
-  };
-  if (forum) {
-    root.classList.add('lc-has-forum');
-    root.append(forum.el);
-    guide.el.querySelector('.lc-guide-pages')?.append(forumGuideSection());
-  }
-  /** Runs once the next dressed town is on screen (the picture of a town just opened shows it whole); at most a few seconds later. */
-  let dressedWaiters: (() => void)[] = [];
-  const whenDressed = (run: () => void): void => {
-    let done = false;
-    const once = (): void => {
-      if (done) return;
-      done = true;
-      run();
-    };
-    dressedWaiters.push(() => requestAnimationFrame(() => requestAnimationFrame(once)));
-    setTimeout(once, 3000);
-  };
 
-  // The keys, very small in the bottom corner (Derek, 2026-11-21: "a small hint in the corner of controls…
-  // F to enter flying mode, escape to return to main"). Only with a keyboard and room for it (ui.css hides
-  // it on touch and in a narrow window); it takes no clicks, and is not shown while flying (the fly layer
-  // has its own "Esc to land").
+  // The keys, very small in the bottom corner (F to enter flying mode, escape to return to main).
+  // Only with a keyboard and room for it (ui.css hides it on touch and in a narrow window); it takes no
+  // clicks, and is not shown while flying (the fly layer has its own "Esc to land").
   const mac = /Mac|iPhone|iPad/.test(navigator.platform ?? '');
   const keyHint = (k: string, what: string): HTMLElement => el('span', { class: 'lc-key' }, [el('kbd', { text: k }), el('span', { text: what })]);
   root.append(
@@ -817,18 +710,6 @@ export function createInterface(host: InterfaceHost): Interface {
       keyHint(mac ? '\u2318Z' : 'Ctrl Z', t('undo')),
     ]),
   );
-  // The tip jar (Derek, 2026-11-25: the menu is too hidden; "a small icon in the corner or just link txt
-  // that says buy me a coffee"). Small and quiet, never in the way: bottom right on a wide screen, under
-  // the left buttons where the tray takes the bottom (ui.css); on a phone it is the menu's last row instead
-  // (menu.ts). Gone while flying, like everything else.
-  const coffee = el('a', {
-    class: 'lc-coffee',
-    html: icon('coffee'),
-    attrs: { href: COFFEE_URL, target: '_blank', rel: 'noopener', 'data-ui': 'coffee' },
-    on: { click: () => track('coffee_clicked', { from: 'corner' }) },
-  });
-  coffee.append(el('span', { text: t('Buy me a coffee') }));
-  root.append(coffee);
   const slots = Math.max(...DRAWER_IDS.map((d) => drawerItems(d).length));
   tray.el.style.setProperty('--lc-slots', String(slots));
   (host.parent ?? document.body).append(root);
@@ -888,7 +769,6 @@ export function createInterface(host: InterfaceHost): Interface {
   const refuse = (reason: string, x: number, y: number): void => {
     const r = canvas.getBoundingClientRect();
     feedback.refuse(reason, x + r.left, y + r.top);
-    refused(reason, tray.state.idle ? 'hand' : tray.state.item);
     tray.shake();
   };
 
@@ -1298,7 +1178,7 @@ export function createInterface(host: InterfaceHost): Interface {
       const item = tray.state.item;
       if (isMischiefTool(item)) {
         lastUse = { ...lastUse, x, y };
-        if (mischief.use(item, look(x, y)?.pick ?? null, { shift: lastUse.shift })) tally(`mischief_${item}`);
+        mischief.use(item, look(x, y)?.pick ?? null, { shift: lastUse.shift });
         return;
       }
       const seen = look(x, y);
@@ -1313,13 +1193,9 @@ export function createInterface(host: InterfaceHost): Interface {
         return perform(planUse(tool(), seen.pick, seen.ctx), x, y);
       });
       if (!done) return;
-      tally('uses');
-      tally(`use_${item}`);
-      if (!isToolId(item)) builtByHand(item);
       if (!isToolId(item) && !isLandTool(item)) {
         tutorial.placed(pieceTop(seen.pick.target));
         dots.placed();
-        forumNudge();
       }
       if (item === 'erase') tutorial.undone();
     },
@@ -1330,7 +1206,6 @@ export function createInterface(host: InterfaceHost): Interface {
       const seen = look(x, y);
       if (seen && collector.hand(() => perform(planErase(seen.pick, seen.ctx), x, y))) {
         navigator.vibrate?.(12);
-        tally('erased');
         tutorial.undone();
       }
     },
@@ -1381,7 +1256,6 @@ export function createInterface(host: InterfaceHost): Interface {
       if (placed && !isToolId(tray.state.item)) {
         tutorial.placed(pieceTop(seen.pick.target));
         dots.placed();
-        forumNudge();
       }
       const cell = 'cell' in first ? first.cell : NO_CELL;
       run = {
@@ -1399,7 +1273,6 @@ export function createInterface(host: InterfaceHost): Interface {
       if (!hand.grab(x, y, coarse())) return false;
       canvas.style.cursor = 'grabbing';
       handRun = true;
-      tally('mischief_hand');
       return true;
     },
     runMove(x, y) {
@@ -1471,12 +1344,6 @@ export function createInterface(host: InterfaceHost): Interface {
   // (While flying, fly mode takes Escape first.)
   const onEscape = (e: KeyboardEvent): void => {
     if (e.key !== 'Escape' || typing(e) || growth.active || fly.active) return;
-    // Global Village open: Escape closes what is innermost there (a dialog, a post, the forum) and nothing else.
-    if (forum?.isOpen) {
-      e.stopPropagation();
-      forum.back();
-      return;
-    }
     // Holding something in the Hand: it is put down, and nothing else happens.
     if (hand.holding) {
       hand.drop();
@@ -1487,7 +1354,7 @@ export function createInterface(host: InterfaceHost): Interface {
   };
   window.addEventListener('keydown', onEscape, true);
   const onKey = (e: KeyboardEvent): void => {
-    if (typing(e) || fly.active || forum?.isOpen) return;
+    if (typing(e) || fly.active) return;
     const key = e.key.toLowerCase();
     // F takes off: what is open closes; a growing town goes on growing; not mid-drag.
     if (key === 'f' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.repeat) {
@@ -1529,28 +1396,23 @@ export function createInterface(host: InterfaceHost): Interface {
   const share = async (): Promise<void> => {
     const link = shareLink(game.world);
     if (link === null) {
-      track('town_shared', { via: 'file' });
       downloadTown(game.world);
       feedback.toast(t('This town is too big for a link, so here it is as a file.'));
     } else if (await copyText(link)) {
-      track('town_shared', { via: 'link' });
       feedback.toast(t('Link copied. Anyone who opens it gets a copy of this town.'));
     } else {
-      track('town_shared', { via: 'link_box' });
       feedback.linkBox(t('Copy this link to share your town:'), link);
     }
   };
   const postcard = async (): Promise<void> => {
     const blob = await makePostcard(canvas, host.renderNow);
     if (blob) {
-      track('postcard_saved');
       download(blob, 'little-city-postcard.png');
     } else feedback.toast(t('The postcard could not be made.'));
   };
   const openFile = async (file: File): Promise<void> => {
     const result = await readTownFile(file);
     if (result.ok) growth.stop();
-    if (result.ok) track('town_file_opened');
     if (result.ok) host.openTown(result.world);
     else feedback.toast(result.reason);
   };
@@ -1605,7 +1467,7 @@ export function createInterface(host: InterfaceHost): Interface {
   // a scenario or ?mischief (which grows its own).
   const firstVisit = ((): boolean => {
     const q = new URLSearchParams(location.search);
-    return !q.has('scenario') && !q.has('mischief') && !q.has('post') && !location.hash.startsWith('#t=');
+    return !q.has('scenario') && !q.has('mischief') && !location.hash.startsWith('#t=');
   })();
   const welcome = firstVisit
     ? maybeWelcome(root, {
@@ -1744,11 +1606,10 @@ export function createInterface(host: InterfaceHost): Interface {
       fly: fly.button,
       mischief: tray.el.querySelector<HTMLElement>('.lc-tab[data-drawer="mischief"]'),
       menu: menu.button,
-      forum: forum?.button ?? null,
     },
     hidden: () => growth.active || welcome.waiting || tutorial.showing || fly.active || root.classList.contains('lc-flying'),
     almanacInMenu: () => phones.matches,
-    inUse: () => ({ almanac: guide.isOpen, fly: fly.active, mischief: tray.state.drawer === 'mischief', forum: forum?.isOpen ?? false }),
+    inUse: () => ({ almanac: guide.isOpen, fly: fly.active, mischief: tray.state.drawer === 'mischief' }),
     placed: () => tutorial.step !== 'place',
   });
   let lastFrame = performance.now();
@@ -1771,16 +1632,12 @@ export function createInterface(host: InterfaceHost): Interface {
     growth,
     guide,
     fly,
-    forum,
     dressed(dressing, shape) {
       collector.dressed(shape ?? game.shape, dressing);
       guide.dressed(dressing);
       fly.dressed(dressing);
       ghostPace.heavy();
       dressedThisFrame = true;
-      const waiting = dressedWaiters;
-      dressedWaiters = [];
-      for (const run of waiting) run();
     },
     glideTo(target, zoom) {
       const now = view.getCamera();
@@ -1803,7 +1660,6 @@ export function createInterface(host: InterfaceHost): Interface {
       lastFrame = now;
       dots.frame();
       root.classList.toggle('lc-visiting', host.visiting?.() ?? false);
-      forum?.frame();
       unlockNotes.frame();
     },
     sync() {
