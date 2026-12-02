@@ -77,7 +77,7 @@ bool bareCut(){
   if (fol < 0.5 || (fol > 1.5 && fol < 2.5) || fol > 3.5) return false;
   float tb = treeBare();
   if (tb <= 0.0) return false;
-  float nz = 0.6 * n2(vRest.xy * 6.5 + treeSeed(2.3) * 40.0) + 0.4 * n2(vRest.zy * 11.0 + 5.0);
+  float nz = 0.6 * N2(vRest.xy * 6.5 + treeSeed(2.3) * 40.0) + 0.4 * N2(vRest.zy * 11.0 + 5.0);
   return nz < tb * 1.2 - 0.08;
 }
 #endif
@@ -116,8 +116,8 @@ vec3 seasonLeaves(vec3 col, float fol){
     float pick = treeSeed(4.13);
     vec3 t = pick < 0.3 ? uLeafA : (pick < 0.55 ? uLeafB : (pick < 0.8 ? uLeafC : uLeafD));
     vec3 t2 = pick < 0.3 ? uLeafB : (pick < 0.55 ? uLeafC : (pick < 0.8 ? uLeafD : uLeafB));
-    t = mix(t, t2, smoothstep(0.5, 0.75, n2(vW.xz * 2.1 + vW.y * 1.7 + pick * 20.0)) * 0.55);
-    float fleck = n2(vW.xz * 3.3 + vW.y * 2.9 + 11.0);
+    t = mix(t, t2, smoothstep(0.5, 0.75, N2(vW.xz * 2.1 + vW.y * 1.7 + pick * 20.0)) * 0.55);
+    float fleck = N2(vW.xz * 3.3 + vW.y * 2.9 + 11.0);
     float k = clamp(turn * 1.3 - (1.0 - turn) * (fleck - 0.3), 0.0, 1.0);
     return mix(col, t * L, k);
   }
@@ -127,7 +127,7 @@ vec3 seasonLeaves(vec3 col, float fol){
 }
 
 vec3 seasonGrass(vec3 g){
-  float spots = smoothstep(0.35, 0.65, n2(vW.xz * 0.37 + 21.0));
+  float spots = smoothstep(0.35, 0.65, N2(vW.xz * 0.37 + 21.0));
   g = mix(g, g * ratio(uSpringGreen, uGrassRef), uSeason.x * uSpringMix);
   g = mix(g, g * ratio(uAutumnGrass, uGrassRef), uSeason.z * uAutumnGrassMix * (0.5 + 0.5 * spots));
   g = mix(g, g * ratio(uFrost, uGrassRef), uWet.w * (0.75 + 0.25 * spots));
@@ -136,7 +136,7 @@ vec3 seasonGrass(vec3 g){
     vec2 fp = vW.xz * 3.1 + 5.7; vec2 fc = floor(fp); vec2 ff = fract(fp) - 0.5;
     float r = h1(fc + 31.0);
     ff -= (vec2(h1(fc + 6.4), h1(fc + 2.2)) - 0.5) * 0.7;
-    float drift = smoothstep(0.4, 0.7, n2(vW.xz * 0.27 + 61.0));
+    float drift = smoothstep(0.4, 0.7, N2(vW.xz * 0.27 + 61.0));
     float bloom = lineAA(length(ff), max(0.075, 1.0 / PX)) * step(1.0 - uSeason.x * (0.08 + 0.3 * drift), r);
     g = mix(g, r > 0.97 ? uFlowerB : (r > 0.93 ? uFlowerA : uFlowerC), bloom);
   }
@@ -150,14 +150,14 @@ vec3 seasonWater(vec3 c, float sd, float riv, bool inland, inout float pen){
   if (uSnow.w > 0.0) {
     // Ice: ponds and basins freeze over; the sea and the rivers freeze only along a sheltered rim.
     float e = inland ? uSnow.w * 1.6 - 0.6 : uSnow.w * (riv > 0.5 ? 0.32 : 0.36) - sd;
-    e += (n2(vW.xz * 2.7) - 0.5) * 0.14 + (n2(vW.xz * 9.0) - 0.5) * 0.04;
+    e += (N2(vW.xz * 2.7) - 0.5) * 0.14 + (N2(vW.xz * 9.0) - 0.5) * 0.04;
     float fw = max(fwidth(e), 1e-4);
     float frozen = smoothstep(-fw, fw, e);
-    vec3 ice = uIce * (0.97 + 0.05 * n2(vW.xz * 1.6));
+    vec3 ice = uIce * (0.97 + 0.05 * N2(vW.xz * 1.6));
     // Cracks, and settled snow lying on it.
-    float cr = abs(fract(vW.x * 0.9 + vW.z * 0.6 + n2(vW.xz * 1.3) * 1.5) - 0.5);
-    float crack = lineAA(cr, 0.012) * smoothstep(0.5, 0.7, n2(vW.xz * 0.8 + 3.0)) * fade(0.4);
-    ice = mix(ice, uSnowCol, smoothstep(0.35, 0.6, uSnow.x + (n2(vW.xz * 1.9) - 0.5) * 0.5) * 0.85);
+    float cr = abs(fract(vW.x * 0.9 + vW.z * 0.6 + N2(vW.xz * 1.3) * 1.5) - 0.5);
+    float crack = lineAA(cr, 0.012) * smoothstep(0.5, 0.7, N2(vW.xz * 0.8 + 3.0)) * fade(0.4);
+    ice = mix(ice, uSnowCol, smoothstep(0.35, 0.6, uSnow.x + (N2(vW.xz * 1.9) - 0.5) * 0.5) * 0.85);
     c = mix(c, ice, frozen);
     pen += frozen * crack * 0.25 + (1.0 - smoothstep(0.7, 1.7, abs(e) / fw)) * 0.4;
   }
@@ -184,7 +184,11 @@ vec3 seasonSurface(vec3 col, vec3 n, float s, int pat, bool top, inout float pen
     col = mix(col, col * vec3(0.82, 0.74, 0.66), uSeason.w * 0.6);
   }
   if (pat == 7 || pat == 25 || pat == 24) return col;     // glass, lamps and foam: never wet or snowed on
+#ifdef BAKED_SURFACE
+  vec2 jit = (n2Pair(vW.xz * 2.3) - 0.5) * 0.09;
+#else
   vec2 jit = (vec2(n2(vW.xz * 2.3), n2(vW.xz * 2.3 + 9.0)) - 0.5) * 0.09;
+#endif
   float over = heightOver(vW.xz + jit) - vW.y;
   // Under something (an eave, an arch, an awning, a crown in leaf): no rain and no snow. Crowns and
   // branches are what is over everything else, so they always count as open.
@@ -195,10 +199,10 @@ vec3 seasonSurface(vec3 col, vec3 n, float s, int pat, bool top, inout float pen
     col *= mix(vec3(1.0), uWetTint, w);
     if (top && open > 0.5 && (pat == 5 || pat == 14 || pat == 23 || pat == 0)) {
       // Puddles in the low spots of paving, cobbles and trails: dark, with a pale streak of sky.
-      float pd = n2(vW.xz * 0.9 + 17.0) + (n2(vW.xz * 3.7) - 0.5) * 0.18;
+      float pd = N2(vW.xz * 0.9 + 17.0) + (N2(vW.xz * 3.7) - 0.5) * 0.18;
       float pfw = max(fwidth(pd), 1e-4);
       float puddle = smoothstep(0.69 - pfw, 0.69 + pfw, pd + uWet.x * 0.06 - 0.06) * smoothstep(0.3, 0.8, uWet.x);
-      float sky = smoothstep(0.62, 0.8, fract((vW.x - vW.z) * 1.4 + n2(vW.xz * 2.0) * 0.4));
+      float sky = smoothstep(0.62, 0.8, fract((vW.x - vW.z) * 1.4 + N2(vW.xz * 2.0) * 0.4));
       col = mix(col, mix(col * vec3(0.62, 0.66, 0.78), uSnowCol * 0.92, sky * 0.45), puddle);
       pen += (1.0 - smoothstep(0.7, 1.7, abs(pd + uWet.x * 0.06 - 0.06 - 0.69) / pfw)) * 0.3 * smoothstep(0.3, 0.8, uWet.x);
       if (uWet.y > 0.0 && puddle > 0.5) {
@@ -224,13 +228,13 @@ vec3 seasonSurface(vec3 col, vec3 n, float s, int pat, bool top, inout float pen
         // eave line still draws the house.
         lip = smoothstep(0.25, 0.45, vW.y - heightOver(vW.xz + down * 0.045));
       }
-      float drift = n2(vW.xz * 1.1 + vW.y * 0.7) * 0.6 + n2(vW.xz * 4.3 + vW.y * 2.0 + 3.0) * 0.4;
+      float drift = N2(vW.xz * 1.1 + vW.y * 0.7) * 0.6 + N2(vW.xz * 4.3 + vW.y * 2.0 + 3.0) * 0.4;
       // Melting: the sunny faces first.
       float sun = uSnow.y * smoothstep(0.85, 1.0, s) * 0.25;
       // Streets and squares are trodden and swept: the paving shows down the middle, the snow banked
       // against the walls and kerbs (the contact shade says where they are) and in a few heaps.
       bool paved = top && (pat == 5 || pat == 14 || pat == 23);
-      float swept = paved ? (0.92 + 0.3 * n2(vW.xz * vec2(0.7, 2.3) + 7.0)) * smoothstep(0.15, 0.6, uSnow.x) : 0.0;
+      float swept = paved ? (0.92 + 0.3 * N2(vW.xz * vec2(0.7, 2.3) + 7.0)) * smoothstep(0.15, 0.6, uSnow.x) : 0.0;
       float e = uSnow.x * 1.3 * face * open + (drift - 0.5) * 0.45 + corner * (paved ? 0.62 : 0.22) + eave * 0.18 - sun - swept - lip * 0.7;
       float fw = max(fwidth(e), 1e-4);
       float cov = smoothstep(0.5 - fw, 0.5 + fw, e);

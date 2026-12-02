@@ -234,6 +234,94 @@ export function hazy(mesh: MeshData): boolean {
 /** As the shader reads it: the pattern without its AIRBORNE bit (src/gen/airborne.ts). */
 const isHaze = (pattern: number): boolean => (pattern & 127) === PATTERN.beam || (pattern & 127) === MIST;
 
+/** River water pattern id (shaders/surface.ts: animated flow alongside PATTERN.water and PATTERN.foam). */
+const PATTERN_RIVER = 40;
+
+const EMPTY_MESH: MeshData = {
+  position: new Float32Array(0),
+  normal: new Float32Array(0),
+  color: new Uint8Array(0),
+  pattern: new Uint8Array(0),
+  inkId: new Uint16Array(0),
+  edge: new Float32Array(0),
+  sway: new Float32Array(0),
+};
+
+const isAnimatedVertex = (sway: number, pattern: number): boolean => {
+  if (sway > 0) return true;
+  const pat = pattern & 127;
+  return pat === PATTERN.water || pat === PATTERN_RIVER || pat === PATTERN.foam;
+};
+
+const allocMesh = (verts: number): MeshData => ({
+  position: new Float32Array(verts * 3),
+  normal: new Float32Array(verts * 3),
+  color: new Uint8Array(verts * 3),
+  pattern: new Uint8Array(verts),
+  inkId: new Uint16Array(verts),
+  edge: new Float32Array(verts),
+  sway: new Float32Array(verts),
+});
+
+const copyTri = (src: MeshData, srcTri: number, dst: MeshData, dstTri: number): void => {
+  const sv = srcTri * 3;
+  const dv = dstTri * 3;
+  const sv3 = sv * 3;
+  const dv3 = dv * 3;
+  for (let i = 0; i < 9; i++) {
+    dst.position[dv3 + i] = src.position[sv3 + i]!;
+    dst.normal[dv3 + i] = src.normal[sv3 + i]!;
+    dst.color[dv3 + i] = src.color[sv3 + i]!;
+  }
+  for (let i = 0; i < 3; i++) {
+    dst.pattern[dv + i] = src.pattern[sv + i]!;
+    dst.inkId[dv + i] = src.inkId[sv + i]!;
+    dst.edge[dv + i] = src.edge[sv + i]!;
+    dst.sway[dv + i] = src.sway[sv + i]!;
+  }
+};
+
+/**
+ * Splits a triangle-soup mesh into immobile triangles (`staticData`) and continuously animated
+ * triangles (`animData`: wind-swaying vertices with `sway > 0`, or water/river/foam patterns).
+ * Zero-copy fast path when a mesh is purely static or purely animated.
+ */
+export function splitStaticMesh(data: MeshData): { staticData: MeshData; animData: MeshData } {
+  const verts = data.position.length / 3;
+  const tris = Math.floor(verts / 3);
+  if (tris === 0) return { staticData: EMPTY_MESH, animData: EMPTY_MESH };
+
+  const { sway, pattern } = data;
+  let animTris = 0;
+  for (let t = 0; t < tris; t++) {
+    const v = t * 3;
+    if (
+      isAnimatedVertex(sway[v]!, pattern[v]!) ||
+      isAnimatedVertex(sway[v + 1]!, pattern[v + 1]!) ||
+      isAnimatedVertex(sway[v + 2]!, pattern[v + 2]!)
+    ) {
+      animTris++;
+    }
+  }
+  if (animTris === 0) return { staticData: data, animData: EMPTY_MESH };
+  if (animTris === tris) return { staticData: EMPTY_MESH, animData: data };
+
+  const staticData = allocMesh((tris - animTris) * 3);
+  const animData = allocMesh(animTris * 3);
+  let si = 0;
+  let ai = 0;
+  for (let t = 0; t < tris; t++) {
+    const v = t * 3;
+    const anim =
+      isAnimatedVertex(sway[v]!, pattern[v]!) ||
+      isAnimatedVertex(sway[v + 1]!, pattern[v + 1]!) ||
+      isAnimatedVertex(sway[v + 2]!, pattern[v + 2]!);
+    if (anim) copyTri(data, t, animData, ai++);
+    else copyTri(data, t, staticData, si++);
+  }
+  return { staticData, animData };
+}
+
 /** Writes a mesh into the pool's arrays at a vertex offset. Returns how many of its vertices are beam or mist (the overlay pass's). */
 function pack(pool: VertexPool, offset: number, mesh: MeshData, slot: number): number {
   const n = mesh.position.length / 3;

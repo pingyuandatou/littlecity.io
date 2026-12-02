@@ -152,6 +152,12 @@ uniform sampler3D tNoise;
 #ifdef INK_TEX
 uniform sampler2D tInk;
 #endif
+#ifdef BAKED_PAPER
+uniform sampler2D tPaper;
+#endif
+#ifdef HALO_TEX
+uniform sampler2D tHalo;
+#endif
 uniform vec2 uOut;         // this pass's target size, device pixels
 uniform float uPR;         // device pixels per CSS pixel in this target
 uniform vec2 uOrigin;      // the world origin on screen, CSS pixels from the bottom left
@@ -236,7 +242,7 @@ vec4 n3(vec3 p){
 // surface within two pixels: both sides of a line, and the line itself, share one point. Its scale
 // follows the zoom in powers of two, blended (as the hatching's spacing is), so the wobble stays
 // about five pixels long at every zoom and nothing jumps while zooming.
-vec4 penAt(vec2 uv, float t){
+vec4 penAt(vec2 uv, float t, out float nearD){
   vec2 r = 2.0 * uPR / uOut;
   float d = texture(tDepth, uv).x;
 #ifndef INK_TEX
@@ -249,6 +255,7 @@ vec4 penAt(vec2 uv, float t){
   d = NEARER(d, NEARER(texture(tDepth, uv + vec2(0.0, r.y)).x, texture(tDepth, uv - vec2(0.0, r.y)).x));
 #endif
 #endif
+  nearD = d;
   vec2 ndc = uv * 2.0 - 1.0;
 #ifdef PERSP
   float z = linZ(d);
@@ -351,21 +358,14 @@ void main(){
   float t = uBoil * floor(uTime * 2.0) * 17.31;
   float steady = min(uWobble, 1.0);
 
-  vec4 pen = penAt(vUv, t);
+  float nearD;
+  vec4 pen = penAt(vUv, t, nearD);
   float thick = uThick;
-#ifdef PERSP
-  // Line weight by distance, as the orbit camera's is by zoom (index.ts): the scale of the page is
-  // read at the nearest surface round this pixel, so both sides of an outline agree.
+#if defined(PERSP) && !defined(INK_TEX)
+  // Line weight by distance, as the orbit camera's is by zoom (index.ts): reuses nearest depth
+  // already computed in penAt() instead of re-sampling tDepth 3-5 redundant times.
   {
-    vec2 r = 2.0 * uPR / uOut;
-    float d = texture(tDepth, vUv).x;
-#ifdef INK_2TAP
-    d = NEARER(d, NEARER(texture(tDepth, vUv + r * 0.7071).x, texture(tDepth, vUv - r * 0.7071).x));
-#else
-    d = NEARER(d, NEARER(texture(tDepth, vUv + vec2(r.x, 0.0)).x, texture(tDepth, vUv - vec2(r.x, 0.0)).x));
-    d = NEARER(d, NEARER(texture(tDepth, vUv + vec2(0.0, r.y)).x, texture(tDepth, vUv - vec2(0.0, r.y)).x));
-#endif
-    float css = uFocal / linZ(d);
+    float css = uFocal / linZ(nearD);
     float nearPx = max(uInkPx.x + 1.0, uInkPx.y);
     float closeness = clamp((css - uInkPx.x) / (nearPx - uInkPx.x), 0.0, 1.0);
     float beyond = clamp(css / max(1.0, uInkPx.x), 0.3, 1.0);
@@ -420,7 +420,11 @@ void main(){
   g = mix(vec3(dot(g, LUM)), g, uSat) + uLift;
   g = mix(g, col, glow);
   if (uGlow > 0.01 && uHalo > 0.0) {
-    // A warm halo round anything lit: two rings of taps on the glow channel.
+    // A warm halo round anything lit: 1/4-res blurred buffer (HALO_TEX) or two rings of taps on glow.
+#ifdef HALO_TEX
+    vec4 hb = texture(tHalo, vUv);
+    g += hb.rgb * hb.a * uHalo * uGlow * (1.0 - glow) * 0.55;
+#else
     float h = 0.0;
     vec3 hc = vec3(0.0);
 #ifdef HALO_FAST
@@ -449,6 +453,7 @@ void main(){
     h = clamp(h / 8.0, 0.0, 1.0);
 #endif
     g += warm * h * uHalo * uGlow * (1.0 - glow) * 0.55;
+#endif
   }
 
 #ifdef PERSP
@@ -460,7 +465,7 @@ void main(){
   vec3 dirS = normalize(uForward + uRight * ndcS.x + uUp * ndcS.y);
   float skyUp = smoothstep(0.0, 0.08, dirS.y);
   vec3 gSky = g;
-  if (uStars > 0.0 && skyUp > 0.0 && uFlat < 1.0) {
+  if (uStars > 0.0 && bg > 0.5 && skyUp > 0.0 && uFlat < 1.0) {
     vec2 fs = dirS.xz / (1.0 + dirS.y) * 640.0;
     vec2 sc = fs / 27.0; vec2 ci = floor(sc); vec2 f = fract(sc) - 0.5;
     float r = h1(ci);
@@ -488,7 +493,7 @@ void main(){
 #else
 #define PAGE_STARS true
 #endif
-  if (uStars > 0.0 && PAGE_STARS) {
+  if (uStars > 0.0 && bg > 0.5 && PAGE_STARS) {
     vec2 sc = fc / 27.0; vec2 ci = floor(sc); vec2 f = fract(sc) - 0.5;
     float r = h1(ci);
     vec2 d = (f - (vec2(h1(ci + 1.7), h1(ci + 5.3)) - 0.5) * 0.7) * 27.0;
@@ -549,15 +554,83 @@ void main(){
   if (uFestive > 0.0) dens *= 1.0 - glow * uFestive * 0.6;
   g = mix(g, uInk, clamp(e * 1.15, 0.0, 1.0) * dens);
 
+#ifdef BAKED_PAPER
+  // Pre-baked paper grain (baked-textures.ts): R = tooth + diagonal fibres + dark flecks (256px),
+  // G = low-freq mottling (1024px, matching 0.011 + 0.032 frequencies).
+  float grain = (texture(tPaper, fc * (1.0 / 256.0)).r - 0.5) * 0.25
+              + (texture(tPaper, fc * (1.0 / 1024.0)).g - 0.5) * 0.10;
+#else
   // Paper grain, after everything: per-pixel tooth, short fibres, soft mottling, the odd fleck.
   float speck = h1(floor(fc)) - 0.5;
   float fibre = n2(vec2(fc.x * 0.08 + fc.y * 0.03, fc.y * 0.9 - fc.x * 0.25)) - 0.5;
   float mott = (n2(fc * 0.011) - 0.5) + 0.6 * (n2(fc * 0.032 + 5.0) - 0.5);
   float fleck = step(0.9965, h1(floor(fc * 0.5) + 3.1));
   float grain = speck * 0.05 + fibre * 0.04 + mott * 0.05 - fleck * 0.06;
+#endif
   float page = 0.4 + 0.6 * dot(uTint, vec3(0.3333));     // darker paper shows less tooth
   g += uPaperAmt * grain * mix(0.36, 1.0, bg) * page * (1.0 - glow);
   oColor = vec4(g, 1.0);
 #endif
+}
+`;
+
+/**
+ * 1/4-resolution night halo downsample pass (Phase 1, HALO_TEX).
+ * Runs a 9-tap (center + 4 cardinal + 4 diagonal) wide tent/ring blur over `tColor` extracting
+ * `glow = c.a` and festive-weighted colour into `haloRT`.
+ * Set `uInvSize` to 1 CSS pixel in UV space: `(1 / cssWidth, 1 / cssHeight)` (i.e. `uPR / uOut`),
+ * so halo radius matches the full-res CSS-pixel halo across every DPR.
+ */
+export const haloDownsampleFragment = /* glsl */ `
+precision highp float;
+precision highp sampler2D;
+in vec2 vUv;
+out vec4 oColor;
+uniform sampler2D tColor;
+uniform vec2 uInvSize;     // 1 CSS pixel in UV space: (1 / cssWidth, 1 / cssHeight) == uPR / uOut
+uniform float uFestive;
+uniform vec3 uLampWarm;
+void main(){
+  vec4 c0 = texture(tColor, vUv);
+  float h = c0.a * 2.0;
+  vec3 hc = c0.rgb * c0.a * 2.0;
+  vec2 r1 = uInvSize * 3.5;
+  vec2 r2 = uInvSize * 5.5;
+  vec4 t0 = texture(tColor, vUv + vec2(r1.x, 0.0));
+  vec4 t1 = texture(tColor, vUv - vec2(r1.x, 0.0));
+  vec4 t2 = texture(tColor, vUv + vec2(0.0, r1.y));
+  vec4 t3 = texture(tColor, vUv - vec2(0.0, r1.y));
+  h += t0.a + t1.a + t2.a + t3.a;
+  hc += t0.rgb * t0.a + t1.rgb * t1.a + t2.rgb * t2.a + t3.rgb * t3.a;
+  vec4 d0 = texture(tColor, vUv + vec2(r2.x, r2.y));
+  vec4 d1 = texture(tColor, vUv + vec2(-r2.x, r2.y));
+  vec4 d2 = texture(tColor, vUv + vec2(r2.x, -r2.y));
+  vec4 d3 = texture(tColor, vUv + vec2(-r2.x, -r2.y));
+  h += 0.6 * (d0.a + d1.a + d2.a + d3.a);
+  hc += 0.6 * (d0.rgb * d0.a + d1.rgb * d1.a + d2.rgb * d2.a + d3.rgb * d3.a);
+  vec3 tint = h > 1e-4 ? hc / h : uLampWarm;
+  vec3 warm = uFestive > 0.0 ? mix(uLampWarm, tint, uFestive * 0.7) : uLampWarm;
+  oColor = vec4(warm, clamp(h / 5.25, 0.0, 1.0));
+}
+`;
+
+/**
+ * Restores a cached static G-buffer (`tColor`, `tId`, `tDepth`) into the active MRT target +
+ * depth buffer without WebGL2 `blitFramebuffer` driver quirks.
+ */
+export const staticCopyFragment = /* glsl */ `
+precision highp float;
+precision highp sampler2D;
+in vec2 vUv;
+uniform sampler2D tColor;
+uniform sampler2D tId;
+uniform sampler2D tDepth;
+layout(location = 0) out vec4 oColor;
+layout(location = 1) out vec4 oId;
+void main(){
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  oColor = texelFetch(tColor, p, 0);
+  oId = texelFetch(tId, p, 0);
+  gl_FragDepth = texelFetch(tDepth, p, 0).x;
 }
 `;

@@ -234,6 +234,11 @@ uniform float uMapRange;
 uniform float uGround;    // strength of the whole effect
 uniform float uSlope;     // how steeply the light falls: lower is a longer cast shadow
 uniform float uCast;      // strength of the cast shadow
+#ifdef BAKED_SURFACE
+uniform sampler2D tNoise2D;
+uniform sampler2D tHatchTAM;
+uniform sampler2D tCobble;
+#endif
 
 #if defined(OVERLAY) || defined(GHOST)
 uniform sampler2D tDepth;
@@ -252,6 +257,14 @@ layout(location = 1) out vec4 oId;
 #endif
 
 ${NOISE}
+#ifdef BAKED_SURFACE
+// Pre-baked 32x32 periodic cubic-Hermite noise (baked-textures.ts): 1 cached bilinear fetch vs 4x h1().
+float n2Fast(vec2 p){ return texture(tNoise2D, p * (1.0 / 32.0)).r; }
+vec2 n2Pair(vec2 p){ return texture(tNoise2D, p * (1.0 / 32.0)).rg; }
+#define N2(p) n2Fast(p)
+#else
+#define N2(p) n2(p)
+#endif
 ${COLOR}
 
 // The scale of the page at this fragment. The orbit camera has one for the whole picture; the fly
@@ -272,7 +285,11 @@ float heightOver(vec2 xz){ return uMap.w - texture(tHeight, (xz - uMap.xy) * uMa
 // nudged by a slow noise, so the edge of the shade wanders like a pencilled one instead of being ruled.
 float grounding(vec3 n){
   if (uGround <= 0.0) return 0.0;
+#ifdef BAKED_SURFACE
+  vec2 xz = vW.xz + (n2Pair(vW.xz * 2.3) - 0.5) * 0.09;
+#else
   vec2 xz = vW.xz + (vec2(n2(vW.xz * 2.3), n2(vW.xz * 2.3 + 9.0)) - 0.5) * 0.09;
+#endif
   if (n.y > 0.5) {
     vec4 sh = texture(tShade, (xz - uMap.xy) * uMap.z);
     float contact = smoothstep(0.06, 0.45, sh.r) * 0.72;
@@ -291,6 +308,7 @@ float grounding(vec3 n){
   return 0.0;
 }
 
+#ifndef BAKED_SURFACE
 // One layer of pencil strokes on a surface. p is a position in the surface's own plane (world
 // units) and dir the direction the strokes run in that plane, so the strokes belong to the surface
 // and do not slide over it when the view moves. Their spacing on the page still stays near
@@ -309,6 +327,7 @@ float hatchLayer(vec2 p, vec2 dir, float seed){
   float lifted = mix(n2(vec2(hv * 0.9 + seed, ha * 0.2)), n2(vec2(hv * 1.8 + seed, ha * 0.4)), fr);
   return max(stroke, between) * smoothstep(0.3, 0.62, lifted);
 }
+#endif
 
 // One layer of wave marks on the water: a short dash along r (level on the page) in a cell of the
 // water C wide in the world, its centre moved by up to j. Only the cell the point is in is read: a
@@ -336,7 +355,7 @@ vec3 earthLook(vec3 c, out float pen){
   float r = h1(ci);
   pen = lineAA(length(f - (vec2(h1(ci + 2.0), h1(ci + 9.0)) - 0.5) * 0.6), 0.07) * step(0.62, r) * 0.35 * fadeAt(0.14);
   pen += lineAA(abs(fract(vW.y * 2.2 + sin((vW.x + vW.z) * 1.3) * 0.08) - 0.5), 0.012) * 0.25;
-  return c * (0.97 + 0.06 * n2(vec2(vW.x + vW.z, vW.y * 3.0)));
+  return c * (0.97 + 0.06 * N2(vec2(vW.x + vW.z, vW.y * 3.0)));
 }
 
 // Rock. Everything is a function of the world position alone (no "along the wall" coordinate), so
@@ -345,28 +364,28 @@ vec3 rockLook(vec3 c, bool top, out float pen){
   if (top) {
     // a flat of bare rock: blotchy, with a few wandering cracks
     vec2 p = vW.xz;
-    c *= 0.95 + 0.1 * n2(p * 1.3);
-    float v = abs(fract(p.x * 0.7 + p.y * 0.45 + n2(p * 0.9) * 1.4) - 0.5);
-    pen = lineAA(v, 0.012) * smoothstep(0.45, 0.7, n2(p * 0.5 + 7.0)) * 0.3 * fadeAt(0.5);
+    c *= 0.95 + 0.1 * N2(p * 1.3);
+    float v = abs(fract(p.x * 0.7 + p.y * 0.45 + N2(p * 0.9) * 1.4) - 0.5);
+    pen = lineAA(v, 0.012) * smoothstep(0.45, 0.7, N2(p * 0.5 + 7.0)) * 0.3 * fadeAt(0.5);
     return c;
   }
   // Beds: tilted a few degrees, sagging a little, each of its own thickness and tone.
-  float bed = vW.y * 2.2 + vW.x * 0.15 + vW.z * 0.1 + 0.4 * n2(vec2(vW.x + vW.z * 0.7, vW.y * 0.6) * 0.5);
-  bed += 0.5 * n2(vec2(bed * 0.85, 3.7));
+  float bed = vW.y * 2.2 + vW.x * 0.15 + vW.z * 0.1 + 0.4 * N2(vec2(vW.x + vW.z * 0.7, vW.y * 0.6) * 0.5);
+  bed += 0.5 * N2(vec2(bed * 0.85, 3.7));
   float row = floor(bed), f = fract(bed);
   c *= 0.925 + 0.12 * h1(vec2(row, 5.0));
   c *= 1.0 - 0.06 * smoothstep(0.7, 1.0, f);                       // each bed darkens toward its underside
-  c *= 0.97 + 0.06 * n2(vec2(vW.x * 0.8 + vW.z, vW.y * 2.0) * 1.6);
+  c *= 0.97 + 0.06 * N2(vec2(vW.x * 0.8 + vW.z, vW.y * 2.0) * 1.6);
   float ax = vW.x * 0.83 + vW.z * 0.61;                            // runs along any face
-  float lifted = smoothstep(0.3, 0.5, n2(vec2(ax * 0.9 + row * 3.1, row * 1.7)));   // the pencil lifts along a bed line
+  float lifted = smoothstep(0.3, 0.5, N2(vec2(ax * 0.9 + row * 3.1, row * 1.7)));   // the pencil lifts along a bed line
   float line = lineAA(0.5 - abs(f - 0.5), 0.02) * lifted;
   // Cracks: three or four to a face, each wandering down part of it.
   float cx = ax * 0.72;
   float ci = floor(cx), cr = h1(vec2(ci, 9.0));
-  float wob = (n2(vec2(vW.y * 1.6 + ci * 5.0, ci)) - 0.5) * 0.34 + (n2(vec2(vW.y * 6.0, ci * 3.0)) - 0.5) * 0.07 + (cr - 0.5) * 0.3;
+  float wob = (N2(vec2(vW.y * 1.6 + ci * 5.0, ci)) - 0.5) * 0.34 + (N2(vec2(vW.y * 6.0, ci * 3.0)) - 0.5) * 0.07 + (cr - 0.5) * 0.3;
   float d = abs(fract(cx) - 0.5 - wob) / 0.72;
   float fwc = fwidth(cx) / 0.72 * 1.2 + 1e-4;                      // from the unbroken coordinate: no hairline between cells
-  float reach = smoothstep(0.34, 0.52, n2(vec2(ci * 7.0, vW.y * 0.5 + cr * 9.0)));
+  float reach = smoothstep(0.34, 0.52, N2(vec2(ci * 7.0, vW.y * 0.5 + cr * 9.0)));
   float crack = (1.0 - smoothstep(0.017 - fwc, 0.017 + fwc, d)) * step(0.28, cr) * reach;
   // and a short scratch here and there off a bed line
   vec2 sp = vec2(ax * 2.3, bed * 1.0); vec2 si = floor(sp); vec2 sf = fract(sp) - 0.5;
@@ -620,21 +639,21 @@ void main(){
     float inRiver = smoothstep(0.55, 0.95, riv);   // the channel itself
     float fan = riv * (1.0 - inRiver);              // the shallows off the mouth
     vec3 c = uSea;
-    float m = n2(vW.xz * 0.32 + vec2(uTime * 0.03, 0.0));
+    float m = N2(vW.xz * 0.32 + vec2(uTime * 0.03, 0.0));
     c = mix(c, uSeaDeep, smoothstep(0.5, 0.8, m) * 0.45);
     // A river is a touch greener and deeper than the sea, with a darker thread down the middle.
     c = mix(c, uSeaDeep * vec3(0.66, 0.9, 0.76), inRiver * 0.85);
-    float sd = vEdge + (n2(vW.xz * 2.3 + uTime * 0.05) - 0.5) * 0.09;
+    float sd = vEdge + (N2(vW.xz * 2.3 + uTime * 0.05) - 0.5) * 0.09;
     // Round the island the water pales in two steps, like the contours of a chart: a wide lazy
     // shelf with a pencilled edge, then the pale shallows at the shore itself. Not in a river.
-    float sd2 = vEdge + (n2(vW.xz * 0.8 + 4.0) - 0.5) * 0.6 + (n2(vW.xz * 3.1) - 0.5) * 0.1;
+    float sd2 = vEdge + (N2(vW.xz * 0.8 + 4.0) - 0.5) * 0.6 + (N2(vW.xz * 3.1) - 0.5) * 0.1;
     float fw2 = max(fwidth(sd2), 1e-4);
     float chart = 1.0 - inRiver;
     c = mix(c, uShallow, (1.0 - smoothstep(1.3 - fw2, 1.3 + fw2, sd2)) * 0.3 * chart);
     c = mix(c, uSeaDeep, (1.0 - smoothstep(0.5, 1.5, abs(sd2 - 1.3) / fw2)) * 0.55 * step(vEdge, 3.0) * chart);
     // The pale shallows: a narrow band along a river's banks, a fan of them off its mouth.
     c = mix(c, uShallow, (1.0 - smoothstep(0.0, mix(0.62, 0.2, inRiver), sd)) * 0.7);
-    c = mix(c, uShallow, fan * 0.45 * (0.8 + 0.2 * n2(vW.xz * 1.4)));
+    c = mix(c, uShallow, fan * 0.45 * (0.8 + 0.2 * N2(vW.xz * 1.4)));
     c *= uSeaKeep;       // the sea keeps its blue through a warm dusk (index.ts)
     // Wave marks lie level on the page whichever way the island is turned, each at its own place on
     // the water (waveMarks), so turning the view turns no mark out of its place.
@@ -656,11 +675,11 @@ void main(){
                + waveMarks(vW.xz - flow * uTime * 0.3, flow, 1.1, 0.14, 71.0, 0.32, 0.3, 0.14, 4.0, 0.03, 0.8, 0.5, 0.45, max(0.026, 0.8 / PX), fwf) * (1.0 - fade(0.2));
       c = mix(c, uFoam, clamp(fm, 0.0, 1.0) * 0.8 * wet);
       // and the water catches the light down the middle of the channel
-      c = mix(c, uShallow, smoothstep(0.35, 0.75, sd) * inRiver * 0.16 * (0.6 + 0.4 * n2(vW.xz * 0.9 - flow * uTime * 0.1)));
+      c = mix(c, uShallow, smoothstep(0.35, 0.75, sd) * inRiver * 0.16 * (0.6 + 0.4 * N2(vW.xz * 0.9 - flow * uTime * 0.1)));
     }
     float rw = max(0.024, 0.9 / PX);     // the foam line never thins below a pixel
     float ring1 = band(sd - 0.1 - 0.035 * sin(uTime * 1.1), rw);
-    float ring2 = band(sd - 0.34 - 0.06 * sin(uTime * 1.1 + 1.4), 0.014) * step(0.42, n2(vW.xz * 2.5 + uTime * 0.2)) * fade(0.12) * (1.0 - inRiver);
+    float ring2 = band(sd - 0.34 - 0.06 * sin(uTime * 1.1 + 1.4), 0.014) * step(0.42, N2(vW.xz * 2.5 + uTime * 0.2)) * fade(0.12) * (1.0 - inRiver);
     c = mix(c, uFoam, clamp(ring1 * 0.95 + ring2 * 0.7, 0.0, 1.0));
     // Seasons: winter's grey sea, ice, rain rings.
     if (uSeasonOn > 0.5) c = seasonWater(c, sd, riv, pat == 11 && vW.y > uSeaY + 0.05, pen);
@@ -676,14 +695,14 @@ void main(){
         //    in edge (0 sand to 1 grass; anything else leaves it at EDGE_FAR), so beaches get a drawn border.
         float sandy = 0.0;
         if (vEdge < 1.5) {
-          float e = vEdge + (n2(vW.xz * 1.9) - 0.5) * 0.55 + (n2(vW.xz * 6.3) - 0.5) * 0.14;
+          float e = vEdge + (N2(vW.xz * 1.9) - 0.5) * 0.55 + (N2(vW.xz * 6.3) - 0.5) * 0.14;
           float fw = max(fwidth(e), 1e-4);
           sandy = 1.0 - smoothstep(0.5 - fw, 0.5 + fw, e);
           pen += (1.0 - smoothstep(0.7, 1.6, abs(e - 0.5) / fw)) * 0.32;
         }
-        vec3 grass = col * (0.965 + 0.07 * n2(vW.xz * 0.45 + 3.0));
+        vec3 grass = col * (0.965 + 0.07 * N2(vW.xz * 0.45 + 3.0));
         // Meadow: wide patches of longer, deeper grass with a wandering edge, so open ground is not one flat green.
-        float meadow = n2(vW.xz * 0.21 + 13.0) + (n2(vW.xz * 1.7 + 5.0) - 0.5) * 0.16;
+        float meadow = N2(vW.xz * 0.21 + 13.0) + (N2(vW.xz * 1.7 + 5.0) - 0.5) * 0.16;
         float mfw = max(fwidth(meadow), 1e-4);
         float deep = smoothstep(0.56 - mfw, 0.56 + mfw, meadow);
         grass *= mix(vec3(1.0), vec3(0.93, 0.965, 0.9), deep);
@@ -710,7 +729,7 @@ void main(){
         vec3 fl = r3 > 0.977 ? uFlowerA : (r3 > 0.953 ? uFlowerB : uFlowerC);
         grass = mix(grass, fl, dotm);
         // From far off single flowers vanish, so they gather into drifts: looser, bigger specks where a slow noise says so.
-        float drift = smoothstep(0.55, 0.75, n2(vW.xz * 0.33 + 41.0));
+        float drift = smoothstep(0.55, 0.75, N2(vW.xz * 0.33 + 41.0));
         vec2 p4 = vW.xz * 1.15 + 7.3; vec2 c4 = floor(p4); vec2 f4 = fract(p4) - 0.5;
         float r4 = h1(c4 + 17.0);
         f4 -= (vec2(h1(c4 + 3.3), h1(c4 + 8.1)) - 0.5) * 0.7;
@@ -722,14 +741,14 @@ void main(){
         float tussock = lineAA(length(f5 * vec2(1.0, 1.7)), max(0.09, 1.4 / PX)) * step(0.62, h1(c5 + 23.0)) * deep * (1.0 - fade(0.3));
         grass = mix(grass, grass * vec3(0.8, 0.9, 0.76), tussock * 0.8);
         // sand: stipple
-        vec3 sand = shade(uSand, s) * (0.975 + 0.05 * n2(vW.xz * 0.7));
+        vec3 sand = shade(uSand, s) * (0.975 + 0.05 * N2(vW.xz * 0.7));
         vec2 ps = vW.xz * 9.0; vec2 cs = floor(ps); vec2 fs = fract(ps) - 0.5;
         float rs = h1(cs);
         float st = lineAA(length(fs - (vec2(h1(cs + 2.0), h1(cs + 9.0)) - 0.5) * 0.6), 0.09) * step(0.74, rs);
         pen += st * 0.3 * fade(0.11) * sandy;
         col = mix(grass, sand, sandy);
       } else {
-        col *= 0.97 + 0.05 * n2(wall * 3.0);
+        col *= 0.97 + 0.05 * N2(wall * 3.0);
       }
     } else if (pat == 2) {
       // ── shingles: rows down the slope, short joints, each shingle a hair different
@@ -795,10 +814,10 @@ void main(){
     } else if (pat == 8) {
       // ── marble: soft tone drift, faint veins, and a bevel under marked top edges
       vec2 p = abs(n.y) > 0.5 ? vW.xz : (abs(n.x) > abs(n.z) ? vec2(vW.z, vW.y) : vec2(vW.x, vW.y));
-      col *= 0.955 + 0.08 * n2(p * 0.8 + 7.0);
-      float warp = n2(p * 1.3) * 1.8 + n2(p * 3.1) * 0.6;
+      col *= 0.955 + 0.08 * N2(p * 0.8 + 7.0);
+      float warp = N2(p * 1.3) * 1.8 + N2(p * 3.1) * 0.6;
       float v = abs(fract((p.x * 0.6 + p.y * 0.4) + warp) - 0.5);
-      float fd = smoothstep(0.25, 0.7, n2(p * 0.6 + 3.0));
+      float fd = smoothstep(0.25, 0.7, N2(p * 0.6 + 3.0));
       col = mix(col, col * vec3(0.9, 0.9, 0.96), lineAA(v, 0.05) * fd * 0.5);
       col = mix(col, col * vec3(0.7, 0.72, 0.84), lineAA(v, 0.007) * fd * 0.8);
       if (abs(n.y) < 0.5) {
@@ -810,10 +829,10 @@ void main(){
       vec2 p = (top ? vW.xz : wall) * 9.0; vec2 c = floor(p); vec2 f = fract(p) - 0.5;
       float r = h1(c);
       pen = lineAA(length(f - (vec2(h1(c + 2.0), h1(c + 9.0)) - 0.5) * 0.6), 0.09) * step(0.74, r) * 0.3 * fade(0.11);
-      col *= 0.975 + 0.05 * n2(p * 0.08);
+      col *= 0.975 + 0.05 * N2(p * 0.08);
       if (!top) {
         // Wet sand: a darker band where the beach slopes into the water, with an uneven upper edge.
-        float wet = 1.0 - smoothstep(0.03, 0.06, vW.y - uSeaY - 0.07 - 0.05 * n2(vW.xz * 2.1));
+        float wet = 1.0 - smoothstep(0.03, 0.06, vW.y - uSeaY - 0.07 - 0.05 * N2(vW.xz * 2.1));
         col *= mix(vec3(1.0), vec3(0.84, 0.86, 0.9), wet);
       }
     } else if (pat == 10) {
@@ -825,8 +844,8 @@ void main(){
       col = rc;
       pen = penR;
       if (side && vEdge < 1.5) {
-        float e = vEdge + (n2(vec2(vW.x * 0.9 + vW.z * 0.6, vW.y * 1.5 + vW.z * 0.5 - vW.x * 0.3) * 1.15 + 2.0) - 0.5) * 0.78
-                        + (n2(vec2(vW.x * 0.7 - vW.z, vW.y * 1.2) * 4.3) - 0.5) * 0.14;
+        float e = vEdge + (N2(vec2(vW.x * 0.9 + vW.z * 0.6, vW.y * 1.5 + vW.z * 0.5 - vW.x * 0.3) * 1.15 + 2.0) - 0.5) * 0.78
+                        + (N2(vec2(vW.x * 0.7 - vW.z, vW.y * 1.2) * 4.3) - 0.5) * 0.14;
         float fw = max(fwidth(e), 1e-4);
         float rk = smoothstep(0.5 - fw, 0.5 + fw, e);
         float penE;
@@ -840,7 +859,7 @@ void main(){
       float r = h1(c);
       f -= (vec2(h1(c + 2.0), h1(c + 9.0)) - 0.5) * 0.6;
       pen = lineAA(abs(f.y), 0.035) * step(abs(f.x), 0.16) * step(0.84, r) * 0.2 * fade(0.14);
-      col *= 0.98 + 0.04 * n2(wall * 1.3);
+      col *= 0.98 + 0.04 * N2(wall * 1.3);
     } else if (pat == 13) {
       // ── brick: running bond
       float y = (top ? vW.z : vW.y) * 10.0; float row = floor(y);
@@ -849,6 +868,12 @@ void main(){
       pen = max(lineAA(abs(fract(y) - 0.5), 0.05), lineAA(abs(fract(x) - 0.5), 0.02) * step(abs(fract(y + 0.5) - 0.5), 0.4)) * 0.2 * fade(0.1);
     } else if (pat == 14) {
       // ── cobbles: rounded stones
+#ifdef BAKED_SURFACE
+      // 16x16 periodic Voronoi tile matching 5.0 stones per world unit (1 mipmapped fetch vs 3x3 loop).
+      vec4 cob = texture(tCobble, (top ? vW.xz : wall) * (5.0 / 16.0));
+      col *= 0.94 + 0.12 * cob.g;
+      pen = cob.r * 0.26 * fade(0.2);
+#else
       vec2 p = (top ? vW.xz : wall) * 5.0; vec2 c = floor(p); vec2 f = fract(p);
       float f1 = 9.0, f2 = 9.0; vec2 who = vec2(0.0);
       for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
@@ -859,10 +884,11 @@ void main(){
       }
       col *= 0.94 + 0.12 * h1(who + 3.0);
       pen = (1.0 - smoothstep(0.05, 0.13, f2 - f1)) * 0.26 * fade(0.2);
+#endif
     } else if (pat == 15) {
       // ── thatch: layers of straw strokes with a ragged lower edge
       float u = dot(vW.xz, tang) * 20.0;
-      float v = vW.y * 3.4 + 0.22 * n2(vec2(u * 0.35, 0.0));
+      float v = vW.y * 3.4 + 0.22 * N2(vec2(u * 0.35, 0.0));
       float row = floor(v);
       col *= 0.9 + 0.12 * fract(v);
       float stroke = lineAA(abs(fract(u + h1(vec2(row, 2.0)) * 0.7) - 0.5), 0.1) * step(0.4, h1(vec2(floor(u), row)));
@@ -890,7 +916,7 @@ void main(){
       float r = h1(c);
       f -= (vec2(h1(c + 3.1), h1(c + 7.7)) - 0.5) * 0.45;
       float arc = lineAA(abs(length(f) - 0.2), 0.035) * step(f.y, 0.03) * step(0.5, r);
-      col = shade(base, mix(s, 1.0, 0.3)) * (0.95 + 0.1 * n2(p * 0.33 + 2.0));
+      col = shade(base, mix(s, 1.0, 0.3)) * (0.95 + 0.1 * N2(p * 0.33 + 2.0));
       col = mix(col, col * vec3(0.62, 0.78, 0.6), arc * fade(0.18));
     } else if (pat == 18) {
       // ── bark: broken upright strokes
@@ -916,7 +942,7 @@ void main(){
     } else if (pat == 21) {
       // ── cloth: soft folds
       float a = top ? vW.x : dot(vW.xz, tang);
-      col *= 0.96 + 0.05 * sin(a * 16.0 + vW.y * 3.0 + n2(wall * 2.0) * 3.0);
+      col *= 0.96 + 0.05 * sin(a * 16.0 + vW.y * 3.0 + N2(wall * 2.0) * 3.0);
       pen = lineAA(abs(fract(a * 4.0 + 0.3 * sin(vW.y * 5.0)) - 0.5), 0.015) * step(0.6, h1(vec2(floor(a * 4.0), 1.0))) * 0.14 * fade(0.25);
     } else if (pat == 22) {
       // ── metal: one soft streak of light, no pencil
@@ -930,7 +956,7 @@ void main(){
       f -= (vec2(h1(c + 2.0), h1(c + 9.0)) - 0.5) * 0.6;
       pen = lineAA(length(f), 0.08) * step(0.66, r) * 0.3 * fade(0.16);
       pen += lineAA(abs(f.y + f.x * 0.3), 0.03) * step(abs(f.x), 0.2) * step(r, 0.16) * 0.22 * fade(0.16);
-      col *= 0.95 + 0.09 * n2(p * 0.12);
+      col *= 0.95 + 0.09 * N2(p * 0.12);
     } else if (pat == 24) {
       // ── foam: churned white water, little rings
       hatchable = 0.0;
@@ -959,21 +985,38 @@ void main(){
 
     // ── pencil hatching in the shade, laid on the surface itself (see hatchLayer): it stays put when
     //    the view pans, orbits or zooms.
-    bool flatish = abs(n.y) > 0.7;
-    vec2 hp = flatish ? vW.xz : vec2(dot(vW.xz, tang), vW.y);
-    float ang = (flatish ? 0.35 : 0.95) + (h1(vId * 91.7) - 0.5) * 0.4;
-    vec2 hd = vec2(cos(ang), sin(ang));
-    float depth = s > 0.95 ? 0.22 : (s > 0.85 ? 0.5 : (s > 0.75 ? 0.8 : 1.0));
     // Grounding: a cooler, darker tone, and the pencil pressed harder there.
     float gnd = hatchable > 0.5 ? grounding(n) * uGround : 0.0;
     col *= mix(vec3(1.0), vec3(0.76, 0.77, 0.9), gnd);
-    depth = max(depth, gnd * 1.15);
-    float amount = hatchLayer(hp, hd, 0.0) * depth;
-    if (s < 0.75) {
-      // the darkest faces get a second, crossing layer
-      amount = max(amount, hatchLayer(hp / 1.3, vec2(-hd.y, hd.x), 9.0) * 0.6);
+    if (uHatch > 0.0 && hatchable > 0.0) {
+      bool flatish = abs(n.y) > 0.7;
+      vec2 hp = flatish ? vW.xz : vec2(dot(vW.xz, tang), vW.y);
+      float ang = (flatish ? 0.35 : 0.95) + (h1(vId * 91.7) - 0.5) * 0.4;
+      vec2 hd = vec2(cos(ang), sin(ang));
+      float depth = s > 0.95 ? 0.22 : (s > 0.85 ? 0.5 : (s > 0.75 ? 0.8 : 1.0));
+      depth = max(depth, gnd * 1.15);
+#ifdef BAKED_SURFACE
+      // Mipmapped Tonal Art Map (baked-textures.ts): 32 strokes/tile at mip 0 (8 texels/stroke).
+      // World-locked UV + hardware trilinear LOD bias keeps spacing locked to uHatchSpacing CSS px.
+      vec2 huv = vec2(dot(hp, hd), dot(hp, vec2(-hd.y, hd.x))) * 2.0;
+      float devSpacing = max(uHatchSpacing * (PX / max(CSS, 1e-3)), 1.0);
+      vec4 tam = texture(tHatchTAM, huv, log2(devSpacing * 0.125));
+      float primary = depth < 0.5
+        ? mix(tam.r, tam.g, clamp((depth - 0.22) / 0.28, 0.0, 1.0))
+        : mix(tam.g, tam.b, clamp((depth - 0.5) / 0.5, 0.0, 1.0));
+      float amount = primary * depth;
+      if (s < 0.75) {
+        amount = max(amount, tam.a * 0.6);
+      }
+#else
+      float amount = hatchLayer(hp, hd, 0.0) * depth;
+      if (s < 0.75) {
+        // the darkest faces get a second, crossing layer
+        amount = max(amount, hatchLayer(hp / 1.3, vec2(-hd.y, hd.x), 9.0) * 0.6);
+      }
+#endif
+      col *= 1.0 - uHatch * hatchable * amount * 0.17;
     }
-    col *= 1.0 - uHatch * hatchable * amount * 0.17;
     col = mix(col, uInk, clamp(pen * uPencil, 0.0, 1.0));
   }
 

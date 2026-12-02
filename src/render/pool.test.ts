@@ -2,7 +2,7 @@ import { describe, expect, test } from 'vitest';
 import { identity, translation } from '@/core/mat4';
 import { EDGE_FAR, MeshBuilder, PATTERN } from '@/gen/mesh';
 import { AIRBORNE, MIST } from '@/gen/airborne';
-import { EDGE_SCALE, hazy, VertexPool } from './pool';
+import { EDGE_SCALE, hazy, splitStaticMesh, VertexPool } from './pool';
 import { DEFAULT_PARAMS, SLOT_COLS, SlotTable } from './slots';
 
 const box = (x: number, color = '#ff8040', ink = 'a') => new MeshBuilder({ ink }).setColor(color).setPattern(PATTERN.brick).box([x, 0, 0], [x + 1, 1, 1]).build();
@@ -127,6 +127,70 @@ describe('VertexPool', () => {
     pool.put('b', 1, box(9));
     expect(pool.min).toEqual([0, 0, 0]);
     expect(pool.max).toEqual([10, 1, 1]);
+  });
+});
+
+describe('splitStaticMesh', () => {
+  test('purely static mesh returns original reference with empty animData (zero copy)', () => {
+    const mesh = box(0);
+    const { staticData, animData } = splitStaticMesh(mesh);
+    expect(staticData).toBe(mesh);
+    expect(animData.position.length).toBe(0);
+  });
+
+  test('purely animated mesh (water or swaying foliage) returns empty staticData with original animData', () => {
+    const water = new MeshBuilder().setPattern(PATTERN.water).tri([0, 0, 0], [0, 0, 1], [1, 0, 0]).build();
+    const sw = splitStaticMesh(water);
+    expect(sw.staticData.position.length).toBe(0);
+    expect(sw.animData).toBe(water);
+
+    const tree = new MeshBuilder().setPattern(PATTERN.leaves).setSway(0.4).tri([0, 0, 0], [0, 1, 0], [1, 0, 0]).build();
+    const st = splitStaticMesh(tree);
+    expect(st.staticData.position.length).toBe(0);
+    expect(st.animData).toBe(tree);
+  });
+
+  test('mixed mesh splits immobile triangles from swaying, water, river (40), and foam triangles accurately', () => {
+    const b = new MeshBuilder({ ink: 'mixed' });
+    // Static brick tri
+    b.setColor('#cc6633').setPattern(PATTERN.brick).setSway(0).setEdge(0.2).tri([0, 0, 0], [1, 0, 0], [0, 1, 0]);
+    // Animated swaying tri (even if only one vertex has sway > 0, whole triangle goes to animData)
+    b.setColor('#228833').setPattern(PATTERN.leaves).setSway((_x, y) => (y > 0.5 ? 0.5 : 0)).tri([2, 0, 0], [3, 0, 0], [2, 1, 0]);
+    // Animated water tri
+    b.setColor('#3366aa').setPattern(PATTERN.water).setSway(0).tri([4, 0, 0], [5, 0, 0], [4, 0, 1]);
+    // Animated foam tri (with AIRBORNE high bit set to verify & 127 masking)
+    b.setColor('#ffffff').setPattern((PATTERN.foam | AIRBORNE) as unknown as typeof PATTERN.foam).setSway(0).tri([6, 0, 0], [7, 0, 0], [6, 0, 1]);
+    // Animated river tri (pattern 40)
+    b.setColor('#4477bb').setPattern(40 as unknown as typeof PATTERN.water).setSway(0).tri([8, 0, 0], [9, 0, 0], [8, 0, 1]);
+    // Static stone tri
+    b.setColor('#888888').setPattern(PATTERN.stone).setSway(0).setEdge(0.5).tri([10, 0, 0], [11, 0, 0], [10, 1, 0]);
+
+    const mesh = b.build();
+    const { staticData, animData } = splitStaticMesh(mesh);
+
+    // 2 static triangles (6 verts), 4 animated triangles (12 verts)
+    expect(staticData.position.length / 3).toBe(6);
+    expect(animData.position.length / 3).toBe(12);
+    expect([...staticData.pattern]).toEqual([
+      PATTERN.brick, PATTERN.brick, PATTERN.brick,
+      PATTERN.stone, PATTERN.stone, PATTERN.stone,
+    ]);
+    expect(staticData.position[0]).toBe(0);
+    expect(staticData.position[9]).toBe(10);
+    expect(staticData.edge[0]).toBeCloseTo(0.2, 5);
+    expect(staticData.edge[3]).toBeCloseTo(0.5, 5);
+
+    expect([...animData.pattern]).toEqual([
+      PATTERN.leaves, PATTERN.leaves, PATTERN.leaves,
+      PATTERN.water, PATTERN.water, PATTERN.water,
+      PATTERN.foam | AIRBORNE, PATTERN.foam | AIRBORNE, PATTERN.foam | AIRBORNE,
+      40, 40, 40,
+    ]);
+    expect(animData.sway[2]).toBeCloseTo(0.5, 5);
+    expect(animData.position[0]).toBe(2);
+    expect(animData.position[9]).toBe(4);
+    expect(animData.position[18]).toBe(6);
+    expect(animData.position[27]).toBe(8);
   });
 });
 

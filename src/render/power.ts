@@ -22,6 +22,12 @@ export interface PowerProfile {
   readonly fastHalo: boolean;
   /** 16-step horizon + 8-tap contact grounding shade (SHADE_16). */
   readonly fastShade: boolean;
+  /** Pre-baked 2D tileable paper/noise/TAM/cobble textures (BAKED_SURFACE + BAKED_PAPER). */
+  readonly bakedShaders: boolean;
+  /** Quarter-resolution night halo pass (HALO_TEX). */
+  readonly haloDownsample: boolean;
+  /** Static G-buffer cache when camera & scene are steady. */
+  readonly staticCache: boolean;
   /** Maximum grounding height map dimension (512 or 1024). */
   readonly groundSizeCap: number;
   /** Minimum ms between routine grounding re-bakes (0 = legacy GROUND_ITEMS=4 frames). */
@@ -52,12 +58,15 @@ export function powerProfile(mode: PowerMode, phone: boolean): PowerProfile {
         maxPixelRatio: 1.5,
         allowSuperSample: false,
         activeFps: 30,
-        idleFps: 20,
+        idleFps: 12,
         idleAfterMs: 1500,
         preferHalfInk: true,
         fastInk: true,
         fastHalo: true,
         fastShade: true,
+        bakedShaders: true,
+        haloDownsample: true,
+        staticCache: true,
         groundSizeCap: 512,
         groundIntervalMs: 500,
         windIntervalMs: 100,
@@ -69,12 +78,15 @@ export function powerProfile(mode: PowerMode, phone: boolean): PowerProfile {
         maxPixelRatio: 2,
         allowSuperSample: false,
         activeFps: 60,
-        idleFps: 30,
+        idleFps: 15,
         idleAfterMs: 1500,
         preferHalfInk: false,
         fastInk: true,
         fastHalo: true,
         fastShade: true,
+        bakedShaders: true,
+        haloDownsample: true,
+        staticCache: true,
         groundSizeCap: 512,
         groundIntervalMs: 300,
         windIntervalMs: 66,
@@ -92,6 +104,9 @@ export function powerProfile(mode: PowerMode, phone: boolean): PowerProfile {
         fastInk: false,
         fastHalo: false,
         fastShade: false,
+        bakedShaders: false,
+        haloDownsample: false,
+        staticCache: false,
         groundSizeCap: phone ? 512 : 1024,
         groundIntervalMs: 0,
         windIntervalMs: 33,

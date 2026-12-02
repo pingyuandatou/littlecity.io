@@ -49,7 +49,7 @@ import { dressDue, onlyStartingTrees } from '@/ui/growth';
 import { isPhone } from '@/ui/dom';
 import { createInterface, type Interface } from '@/ui/interface';
 import { isTall, loadTown } from '@/world/save';
-import { setLifeLow } from '@/life/quality';
+import { setLifeIdleSync, setLifeLow } from '@/life/quality';
 import { createAutosave } from './autosave';
 import { createGame, type GameStart } from './game';
 import { createMusic } from './music';
@@ -625,8 +625,12 @@ function frame(now: number): void {
   lastCamTz = cam.target[2];
 
   const real = Math.min(0.1, Math.max(0, (now - last) / 1000));
+  const targetFps = pacer.targetFps(now, active);
+  // In 12–15 Hz idle viewing, step "on-twos" poses cleanly in sync with every delivered frame;
+  // resume normal staggered 60 Hz cadence immediately on any interaction or in ultra mode.
+  setLifeIdleSync(!active && targetFps > 0 && targetFps <= 20);
   if (governor) {
-    // Keep governor thresholds aligned with intentional frame pacing so 30/20fps idle never downgrades quality.
+    // Keep governor thresholds aligned with intentional frame pacing so 15/12fps idle never downgrades quality.
     governor.setTargetFrameMs?.(pacer.targetIntervalMs(now, active));
     // A frame that built some of what mischief left waiting is judged without that work (a few ms, held to a
     // budget): it was left out altogether, and a fire lasts minutes, every frame of it with rebuilds waiting,

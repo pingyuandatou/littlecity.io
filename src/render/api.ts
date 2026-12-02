@@ -76,6 +76,10 @@ export interface ViewStats {
   groundBakes?: number;
   /** Number of wind field texture uploads performed since view creation. */
   windUploads?: number;
+  /** Number of frames that reused the cached static G-buffer instead of re-drawing static chunks. */
+  staticCacheHits?: number;
+  /** Number of times the static G-buffer cache was baked or re-baked. */
+  staticCacheMisses?: number;
 }
 
 export interface ViewOptions {

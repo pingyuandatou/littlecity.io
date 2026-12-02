@@ -42,12 +42,15 @@ describe('power modes & profiles', () => {
         maxPixelRatio: 1.5,
         allowSuperSample: false,
         activeFps: 30,
-        idleFps: 20,
+        idleFps: 12,
         idleAfterMs: 1500,
         preferHalfInk: true,
         fastInk: true,
         fastHalo: true,
         fastShade: true,
+        bakedShaders: true,
+        haloDownsample: true,
+        staticCache: true,
         groundSizeCap: 512,
         groundIntervalMs: 500,
         windIntervalMs: 100,
@@ -63,12 +66,15 @@ describe('power modes & profiles', () => {
         maxPixelRatio: 2,
         allowSuperSample: false,
         activeFps: 60,
-        idleFps: 30,
+        idleFps: 15,
         idleAfterMs: 1500,
         preferHalfInk: false,
         fastInk: true,
         fastHalo: true,
         fastShade: true,
+        bakedShaders: true,
+        haloDownsample: true,
+        staticCache: true,
         groundSizeCap: 512,
         groundIntervalMs: 300,
         windIntervalMs: 66,
@@ -89,6 +95,9 @@ describe('power modes & profiles', () => {
       fastInk: false,
       fastHalo: false,
       fastShade: false,
+      bakedShaders: false,
+      haloDownsample: false,
+      staticCache: false,
       groundSizeCap: 1024,
       groundIntervalMs: 0,
       windIntervalMs: 33,
@@ -108,7 +117,7 @@ describe('frame pacer', () => {
     expect(p.shouldDraw(2, true)).toBe(true);
   });
 
-  test('balanced paces 60fps active and 30fps idle on a 60Hz display', () => {
+  test('balanced paces 60fps active and 15fps idle on a 60Hz display', () => {
     const p = createFramePacer(powerProfile('balanced', false));
     p.touch(0);
 
@@ -121,21 +130,21 @@ describe('frame pacer', () => {
     }
     expect(activeDraws).toBe(60);
 
-    // After idleAfterMs (1500ms) with active=false -> drops to 30fps (draws every other 60Hz tick)
+    // After idleAfterMs (1500ms) with active=false -> drops to 15fps (draws every 4th 60Hz tick)
     let idleDraws = 0;
     for (let i = 0; i < 120; i++) {
       const t = 2000 + i * (1000 / 60);
-      expect(p.targetFps(t, false)).toBe(30);
-      expect(p.targetIntervalMs(t, false)).toBeCloseTo(1000 / 30, 5);
+      expect(p.targetFps(t, false)).toBe(15);
+      expect(p.targetIntervalMs(t, false)).toBeCloseTo(1000 / 15, 5);
       if (p.shouldDraw(t, false)) idleDraws++;
     }
-    expect(idleDraws).toBe(60);
+    expect(idleDraws).toBe(30);
 
     // Active flag immediately restores 60fps even without touch()
     expect(p.targetFps(5000, true)).toBe(60);
   });
 
-  test('balanced caps a 120Hz display to 60fps active and 30fps idle', () => {
+  test('balanced caps a 120Hz display to 60fps active and 15fps idle', () => {
     const p = createFramePacer(powerProfile('balanced', false));
     p.touch(0);
 
@@ -151,10 +160,10 @@ describe('frame pacer', () => {
       const t = 2000 + i * (1000 / 120);
       if (p.shouldDraw(t, false)) idleDraws++;
     }
-    expect(idleDraws).toBe(30);
+    expect(idleDraws).toBe(15);
   });
 
-  test('eco paces 30fps active and 20fps idle on a 60Hz display', () => {
+  test('eco paces 30fps active and 12fps idle on a 60Hz display', () => {
     const p = createFramePacer(powerProfile('eco', true));
     p.touch(0);
 
@@ -170,7 +179,7 @@ describe('frame pacer', () => {
       const t = 2000 + i * (1000 / 60);
       if (p.shouldDraw(t, false)) idleDraws++;
     }
-    expect(idleDraws).toBe(20);
+    expect(idleDraws).toBe(12);
   });
 
   test('setProfile, setFpsOverride, and reset work cleanly', () => {
@@ -180,13 +189,13 @@ describe('frame pacer', () => {
     expect(p.targetIntervalMs(0, true)).toBeCloseTo(1000 / 24, 5);
 
     p.setFpsOverride(null);
-    expect(p.targetFps(5000, false)).toBe(30);
+    expect(p.targetFps(5000, false)).toBe(15);
 
     p.setFpsOverride(0);
-    expect(p.targetFps(5000, false)).toBe(30);
+    expect(p.targetFps(5000, false)).toBe(15);
 
     p.setProfile(powerProfile('eco', false));
-    expect(p.targetFps(5000, false)).toBe(20);
+    expect(p.targetFps(5000, false)).toBe(12);
     expect(p.targetFps(5000, true)).toBe(30);
 
     // Draw at 5000, next tick at 5010 would normally be skipped, but reset() allows immediate draw

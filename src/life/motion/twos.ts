@@ -16,28 +16,47 @@
 // many hands drawing, and it spreads the work.
 
 import { MOTION } from '@/style/animation';
+import { lifeIdleSync } from '../quality';
 
 /** The time of the drawing that is showing at `seconds`. */
 export function onTwos(seconds: number, phase = 0): number {
+  if (lifeIdleSync()) return seconds;
   const fps = MOTION.poseFps;
   return (Math.floor(seconds * fps + phase) - phase) / fps;
 }
 
 export class Twos {
   private acc: number;
+  private carry = 0;
+  private seeded: boolean;
 
   constructor(phase = 0) {
     // Start part-way to the first drawing, by the item's phase.
-    this.acc = (phase % 1) / MOTION.poseFps;
+    const offset = ((phase % 1) + 1) % 1;
+    this.acc = offset / MOTION.poseFps;
+    this.seeded = offset > 0;
   }
 
   /** Call every frame. Returns the seconds to advance the pose by now: 0, or the time since the last drawing. */
   tick(dt: number): number {
+    if (lifeIdleSync()) {
+      // In 12–15 Hz idle viewing, every delivered frame IS an "on-twos" drawing: coalesce any
+      // pending real elapsed time + dt so poses step cleanly on every tick without dropping frames
+      // or double-stepping.
+      const step = this.carry + dt;
+      this.carry = 0;
+      this.acc = 0;
+      this.seeded = false;
+      return step > 0 ? step : 0;
+    }
     this.acc += dt;
+    this.carry += dt;
     // A hair of slack, so a 60 fps frame loop lands on every fifth frame and not sometimes the sixth.
     if (this.acc < 1 / MOTION.poseFps - 1e-4) return 0;
-    const step = this.acc;
+    const step = this.seeded ? this.acc : this.carry;
     this.acc = 0;
+    this.carry = 0;
+    this.seeded = false;
     return step;
   }
 }

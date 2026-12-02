@@ -52,16 +52,17 @@ import {
   zoomPose,
   type CameraFrame,
 } from './camera';
+import { createBakedTextures } from './baked-textures';
 import { gradeAt } from './grade';
 import { powerProfile, type PowerProfile } from './power';
 import { qualityLevels, type Quality } from './quality';
 import { buildWithin, oldestFirst, REBUILD_BUDGET_MS, sameAnchors, sameKeys } from './rebuild-budget';
 import { paperOf, seasonFrame, seasonGrade } from './season';
-import { hazy } from './pool';
+import { hazy, splitStaticMesh } from './pool';
 import { PoolMesh } from './poolmesh';
 import { createPrecip } from './precip';
 import { registriesFor, type Registries } from './registries';
-import { compositeFragment, paperFragment, screenVertex, skyFragment } from './shaders/composite';
+import { compositeFragment, haloDownsampleFragment, paperFragment, screenVertex, skyFragment, staticCopyFragment } from './shaders/composite';
 import { packOutputs, unpackFragment, usesDirect3D, type Properties } from './packed';
 import { GROUND_MAP, heightFragment, heightVertex, shadeFragment } from './shaders/ground';
 import { surfaceFragment, surfaceVertex } from './shaders/surface';
@@ -272,6 +273,48 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
     compositeUniforms.tInk.value = inkRT.texture;
     return inkRT;
   };
+  /** 1/4-resolution night halo buffer (HALO_TEX): lazily allocated on first night frame. */
+  let haloRT: THREE.WebGLRenderTarget | null = null;
+  const haloTarget = (): THREE.WebGLRenderTarget => {
+    const hw = Math.max(1, town.out.width >> 2);
+    const hh = Math.max(1, town.out.height >> 2);
+    if (!haloRT) {
+      haloRT = new THREE.WebGLRenderTarget(hw, hh, {
+        type: THREE.UnsignedByteType,
+        format: THREE.RGBAFormat,
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        depthBuffer: false,
+        stencilBuffer: false,
+        generateMipmaps: false,
+        colorSpace: THREE.NoColorSpace,
+      });
+      compositeUniforms.tHalo.value = haloRT.texture;
+    } else if (haloRT.width !== hw || haloRT.height !== hh) {
+      haloRT.setSize(hw, hh);
+    }
+    return haloRT;
+  };
+  /** Cached static G-buffer (paper + immobile chunk geometry), lazily created when eligible. */
+  let staticTown: TownTarget | null = null;
+  let staticCacheValid = false;
+  let lastStaticKey = '';
+  let staticCacheHits = 0;
+  let staticCacheMisses = 0;
+  const staticTownTarget = (): TownTarget => {
+    const sw = town.out.width;
+    const sh = town.out.height;
+    if (!staticTown) {
+      staticTown = townTarget(sw, sh, THREE.UnsignedIntType);
+      staticCopyUniforms.tColor.value = staticTown.out.textures[0]!;
+      staticCopyUniforms.tId.value = staticTown.out.textures[1]!;
+      staticCopyUniforms.tDepth.value = staticTown.depth;
+    } else if (staticTown.out.width !== sw || staticTown.out.height !== sh) {
+      staticTown.out.setSize(sw, sh);
+      if (staticTown.draw !== staticTown.out) staticTown.draw.setSize(sw, sh);
+    }
+    return staticTown;
+  };
 
   // Grounding: the town's heights from straight above, and the shade baked from them (shaders/ground.ts).
   // A soft shade: phones and power-saving profiles bake it smaller.
@@ -307,6 +350,8 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
   noiseTex.wrapS = noiseTex.wrapT = noiseTex.wrapR = THREE.RepeatWrapping;
   noiseTex.unpackAlignment = 1;
   noiseTex.needsUpdate = true;
+  // Pre-baked 2D tileable textures for Phase 1 NPR shaders (paper grain, 2D noise, TAM hatching, Voronoi cobbles).
+  const baked = createBakedTextures();
 
   // ── materials ────────────────────────────────────────────────────────────
   const v3 = (): { value: THREE.Vector3 } => ({ value: new THREE.Vector3() });
@@ -376,6 +421,10 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
     uTwig: v3(),
     uBlossomA: v3(),
     uBlossomB: v3(),
+    // baked NPR textures (BAKED_SURFACE)
+    tNoise2D: { value: baked.noise2D as THREE.Texture },
+    tHatchTAM: { value: baked.hatchTAM as THREE.Texture },
+    tCobble: { value: baked.cobble as THREE.Texture },
     // fly mode only (the PERSP variants)
     uFocal: { value: 1 },
     uClip: { value: new THREE.Vector2(0.01, 100) },
@@ -388,8 +437,13 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
     uMagic: v3(),
     uRed: v3(),
   };
+  const surfaceDefines = (extra: Record<string, number> = {}): Record<string, number> => ({
+    ...extra,
+    ...(power.bakedShaders ? { BAKED_SURFACE: 1 } : {}),
+  });
   const surfaceMaterial = new THREE.RawShaderMaterial({
     glslVersion: THREE.GLSL3,
+    defines: surfaceDefines(),
     vertexShader: surfaceVertex,
     fragmentShader: townFragment,
     uniforms: surfaceUniforms,
@@ -399,7 +453,7 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
   // so the rest of the year pays nothing for it.
   const bareMaterial = new THREE.RawShaderMaterial({
     glslVersion: THREE.GLSL3,
-    defines: { BARE: 1 },
+    defines: surfaceDefines({ BARE: 1 }),
     vertexShader: surfaceVertex,
     fragmentShader: townFragment,
     uniforms: surfaceUniforms,
@@ -409,14 +463,14 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
   // (CAP: its back faces, flat and dark). Nothing inside the map is touched by either.
   const moverMaterial = new THREE.RawShaderMaterial({
     glslVersion: THREE.GLSL3,
-    defines: { EDGECUT: 1 },
+    defines: surfaceDefines({ EDGECUT: 1 }),
     vertexShader: surfaceVertex,
     fragmentShader: townFragment,
     uniforms: surfaceUniforms,
   });
   const capMaterial = new THREE.RawShaderMaterial({
     glslVersion: THREE.GLSL3,
-    defines: { EDGECUT: 1, CAP: 1 },
+    defines: surfaceDefines({ EDGECUT: 1, CAP: 1 }),
     vertexShader: surfaceVertex,
     fragmentShader: townFragment,
     uniforms: surfaceUniforms,
@@ -498,6 +552,8 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
     tDepth: { value: town.depth as THREE.Texture },
     tNoise: { value: noiseTex as THREE.Texture },
     tInk: { value: null as THREE.Texture | null },
+    tPaper: { value: baked.paper as THREE.Texture },
+    tHalo: { value: null as THREE.Texture | null },
     uOut: { value: new THREE.Vector2(1, 1) },
     uPR: { value: 1 },
     uOrigin: { value: new THREE.Vector2() },
@@ -554,8 +610,41 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
     ...(halfInk ? { INK_TEX: 1 } : superSample > 1 ? { FINE_DEPTH: 1 } : {}),
     ...(power.fastInk ? { INK_2TAP: 1 } : {}),
     ...(power.fastHalo ? { HALO_FAST: 1 } : {}),
+    ...(power.bakedShaders ? { BAKED_PAPER: 1 } : {}),
+    ...(power.haloDownsample ? { HALO_TEX: 1 } : {}),
   });
   const compositeMaterial = post(compositeDefines());
+  // 1/4-res night halo downsample pass (HALO_TEX)
+  const haloUniforms = {
+    tColor: compositeUniforms.tColor,
+    uInvSize: { value: new THREE.Vector2(1, 1) },
+    uFestive: compositeUniforms.uFestive,
+    uLampWarm: compositeUniforms.uLampWarm,
+  };
+  const haloMaterial = new THREE.RawShaderMaterial({
+    glslVersion: THREE.GLSL3,
+    vertexShader: screenVertex,
+    fragmentShader: haloDownsampleFragment,
+    uniforms: haloUniforms,
+    depthTest: false,
+    depthWrite: false,
+  });
+  // Static G-buffer restore pass: AlwaysDepth + depthWrite ensures WebGL2 writes gl_FragDepth unconditionally.
+  const staticCopyUniforms = {
+    tColor: { value: null as THREE.Texture | null },
+    tId: { value: null as THREE.Texture | null },
+    tDepth: { value: null as THREE.Texture | null },
+  };
+  const staticCopyMaterial = new THREE.RawShaderMaterial({
+    glslVersion: THREE.GLSL3,
+    vertexShader: screenVertex,
+    fragmentShader: staticCopyFragment,
+    uniforms: staticCopyUniforms,
+    blending: THREE.NoBlending,
+    depthTest: true,
+    depthFunc: THREE.AlwaysDepth,
+    depthWrite: true,
+  });
   // The half-resolution ink mask shares the uniforms but has its own target size.
   const inkUniforms = { ...compositeUniforms, uOut: { value: new THREE.Vector2(1, 1) }, uPR: { value: 1 } };
   const inkDefines = (): Record<string, number> => ({
@@ -699,6 +788,8 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
   postScene.add(postMesh);
   const inkMesh = screenMesh(inkMaterial);
   const inkScene = new THREE.Scene().add(inkMesh);
+  const haloScene = new THREE.Scene().add(screenMesh(haloMaterial));
+  const staticCopyScene = new THREE.Scene().add(screenMesh(staticCopyMaterial));
   const shadeScene = new THREE.Scene().add(screenMesh(shadeMaterial));
   // Packed only: the pass that splits the town's one target into the colour and the ink ids.
   const unpackUniforms = { tPacked: { value: town.draw.texture as THREE.Texture } };
@@ -720,14 +811,34 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
   camera.matrixAutoUpdate = false;
 
   // ── pools ────────────────────────────────────────────────────────────────
+  // Each 16 × 16 chunk is split into immobile geometry (`chunkPools`, eligible for the static G-buffer
+  // cache) and continuously animated geometry (`chunkAnimPools`: swaying trees/foliage and water/foam).
   const chunkPools = new Map<string, PoolMesh>();
+  const chunkAnimPools = new Map<string, PoolMesh>();
   const addPool = (cull: boolean, material: THREE.Material = surfaceMaterial): PoolMesh => {
     const p = new PoolMesh(material, overlayMaterial, cull);
     scene.add(p.mesh);
     overlayScene.add(p.overlay);
     return p;
   };
-  for (const c of allChunks()) chunkPools.set(`${c.cx}:${c.cz}`, addPool(true));
+  for (const c of allChunks()) {
+    const k = `${c.cx}:${c.cz}`;
+    chunkPools.set(k, addPool(true));
+    chunkAnimPools.set(k, addPool(true));
+  }
+  const putChunkMesh = (chunk: string, key: string, hash: number, mesh: MeshData, slot: number): void => {
+    const { staticData, animData } = splitStaticMesh(mesh);
+    const sp = chunkPools.get(chunk)!.pool;
+    const ap = chunkAnimPools.get(chunk)!.pool;
+    if (staticData.position.length > 0) sp.put(key, hash, staticData, slot);
+    else sp.remove(key);
+    if (animData.position.length > 0) ap.put(key, hash, animData, slot);
+    else ap.remove(key);
+  };
+  const removeChunkMesh = (chunk: string, key: string): void => {
+    chunkPools.get(chunk)!.pool.remove(key);
+    chunkAnimPools.get(chunk)!.pool.remove(key);
+  };
   const dynamic = addPool(false);
   // Actors and spawned things (people, birds, boats, smoke) move every frame. They live in a pool of
   // their own that is left out of the grounding picture, so their moving never makes it redraw.
@@ -756,7 +867,11 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
   };
   const ghostScene = new THREE.Scene().add(dynamic.addView(ghostMaterial));
   const ghostPostScene = new THREE.Scene().add(screenMesh(ghostComposite));
-  const allPools = [...chunkPools.values(), dynamic, ...moverPools];
+  const staticPools = [...chunkPools.values()];
+  const dynPools = [...chunkAnimPools.values(), dynamic, ...moverPools];
+  const allPools = [...staticPools, ...dynPools];
+  let liftedMovedThisFrame = false;
+  const q250 = (v: number): number => Math.round(v * 250);
   // The debug handle on the moving things' pool (tools): vertices drawn, and how many of them are retired.
   (globalThis as { __lcMovers?: { count: number; garbage: number } }).__lcMovers = movers.pool;
   const chunkKeyOf = (x: number, z: number): string => `${Math.floor(x / CHUNK)}:${Math.floor(z / CHUNK)}`;
@@ -874,11 +989,13 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
     const h = Math.max(1, Math.round(height * pixelRatio));
     // (1.5 times is not a whole number of pixels on every size.)
     const sw = Math.max(1, Math.round(w * superSample)), sh = Math.max(1, Math.round(h * superSample));
-    for (const t of eye ? [town, eye] : [town]) {
+    for (const t of [town, ...(eye ? [eye] : []), ...(staticTown ? [staticTown] : [])]) {
       t.out.setSize(sw, sh);
       if (t.draw !== t.out) t.draw.setSize(sw, sh);
     }
     if (halfInk) inkTarget().setSize(Math.max(1, w >> 1), Math.max(1, h >> 1));
+    if (haloRT) haloRT.setSize(Math.max(1, sw >> 2), Math.max(1, sh >> 2));
+    staticCacheValid = false;
   };
   const sameDefines = (a: Record<string, unknown> | undefined, b: Record<string, unknown>): boolean => {
     const ka = Object.keys(a ?? {});
@@ -888,30 +1005,24 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
     return true;
   };
   const syncPowerShaders = (): void => {
-    const nextComp = compositeDefines();
-    if (!sameDefines(compositeMaterial.defines, nextComp)) {
-      compositeMaterial.defines = nextComp;
-      compositeMaterial.needsUpdate = true;
-      if (persp) {
-        persp.composite.defines = { ...nextComp, PERSP: 1, ...(revz ? { REVZ: 1 } : {}) };
-        persp.composite.needsUpdate = true;
+    const perspExtra = { PERSP: 1, ...(revz ? { REVZ: 1 } : {}) };
+    const updateMat = (mat: THREE.RawShaderMaterial, next: Record<string, number>, twin?: THREE.RawShaderMaterial | null, twinExtra: Record<string, number> = {}): boolean => {
+      if (sameDefines(mat.defines, next)) return false;
+      mat.defines = next;
+      mat.needsUpdate = true;
+      if (twin) {
+        twin.defines = { ...next, ...perspExtra, ...twinExtra };
+        twin.needsUpdate = true;
       }
-    }
-    const nextInk = inkDefines();
-    if (!sameDefines(inkMaterial.defines, nextInk)) {
-      inkMaterial.defines = nextInk;
-      inkMaterial.needsUpdate = true;
-      if (persp?.ink) {
-        persp.ink.defines = { ...nextInk, PERSP: 1, ...(revz ? { REVZ: 1 } : {}) };
-        persp.ink.needsUpdate = true;
-      }
-    }
-    const nextShade = shadeDefines();
-    if (!sameDefines(shadeMaterial.defines, nextShade)) {
-      shadeMaterial.defines = nextShade;
-      shadeMaterial.needsUpdate = true;
-      groundStale = true;
-    }
+      return true;
+    };
+    if (updateMat(surfaceMaterial, surfaceDefines(), persp?.surface)) staticCacheValid = false;
+    if (updateMat(bareMaterial, surfaceDefines({ BARE: 1 }), persp?.bare)) staticCacheValid = false;
+    updateMat(moverMaterial, surfaceDefines({ EDGECUT: 1 }), persp?.movers, { NEAR_FADE: 1 });
+    updateMat(capMaterial, surfaceDefines({ EDGECUT: 1, CAP: 1 }), persp?.cap, { NEAR_FADE: 1 });
+    updateMat(compositeMaterial, compositeDefines(), persp?.composite);
+    updateMat(inkMaterial, inkDefines(), persp?.ink);
+    if (updateMat(shadeMaterial, shadeDefines())) groundStale = true;
   };
   const syncGroundSize = (): void => {
     const nextSize = desiredGroundSize();
@@ -940,10 +1051,13 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
   const dropAll = (): void => {
     groundMotion.clear();
     for (const p of chunkPools.values()) p.pool.clear();
+    for (const p of chunkAnimPools.values()) p.pool.clear();
     for (const d of structures.values()) {
       d.alive = false;
       slots.release(d.slot);
     }
+    liftedMovedThisFrame = false;
+    staticCacheValid = false;
     structures.clear();
     layers.clear();
     partOutputs.clear();
@@ -994,8 +1108,8 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
     spent.structures++;
     spent.vertices += out.mesh.position.length / 3;
     const chunk = structureChunk(s);
-    if (old && old.chunk !== chunk) chunkPools.get(old.chunk)!.pool.remove(`s:${s.id}`);
-    chunkPools.get(chunk)!.pool.put(`s:${s.id}`, s.hash, out.mesh, old?.slot ?? 0);
+    if (old && old.chunk !== chunk) removeChunkMesh(old.chunk, `s:${s.id}`);
+    putChunkMesh(chunk, `s:${s.id}`, s.hash, out.mesh, old?.slot ?? 0);
     const moved = !old || !sameAnchors(old.anchors, out.anchors);
     setAnchors(old?.anchors, out.anchors);
     if (old) {
@@ -1027,8 +1141,12 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
     const { generators, parts } = reg;
     for (const [id, d] of structures) {
       if (next.structures.has(id)) continue;
-      chunkPools.get(d.chunk)!.pool.remove(`s:${id}`);
+      removeChunkMesh(d.chunk, `s:${id}`);
       d.alive = false;
+      if (d.lifts > 0) {
+        liftedMovedThisFrame = true;
+        staticCacheValid = false;
+      }
       slots.release(d.slot);
       setAnchors(d.anchors, {});
       structures.delete(id);
@@ -1058,7 +1176,7 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
         spent.layers += performance.now() - t;
         if (!out) continue;
         spent.vertices += out.mesh.position.length / 3;
-        chunkPools.get(k)!.pool.put(id, hash, out.mesh, 0);
+        putChunkMesh(k, id, hash, out.mesh, 0);
         setAnchors(old?.anchors, out.anchors);
         layers.set(id, { hash, anchors: out.anchors });
       }
@@ -1097,22 +1215,60 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
 
   /** Slots crossing the edge of the map with a cut face to fill (params.d < −1.5): the cap pass runs only while there are any. */
   const capSlots = new Set<number>();
-  const makeHandle = (slot: () => number, base: () => Mat4Like, release: () => void): InstanceHandle => ({
+  const makeHandle = (slot: () => number, base: () => Mat4Like, release: () => void, lifted = false): InstanceHandle => ({
     get base() {
       return base();
     },
     setMatrix(m) {
       const s = slot();
-      if (s > 0) slots.setMatrix(s, m);
+      if (s <= 0) return;
+      if (lifted) {
+        const off = s * 16;
+        const d = slots.data;
+        const b0 = d[off]!, b1 = d[off + 1]!, b2 = d[off + 2]!, b3 = d[off + 3]!;
+        const b4 = d[off + 4]!, b5 = d[off + 5]!, b6 = d[off + 6]!, b7 = d[off + 7]!;
+        const b8 = d[off + 8]!, b9 = d[off + 9]!, b10 = d[off + 10]!, b11 = d[off + 11]!;
+        slots.setMatrix(s, m);
+        if (
+          Math.abs(d[off]! - b0) > 1e-4 || Math.abs(d[off + 1]! - b1) > 1e-4 || Math.abs(d[off + 2]! - b2) > 1e-4 || Math.abs(d[off + 3]! - b3) > 1e-4 ||
+          Math.abs(d[off + 4]! - b4) > 1e-4 || Math.abs(d[off + 5]! - b5) > 1e-4 || Math.abs(d[off + 6]! - b6) > 1e-4 || Math.abs(d[off + 7]! - b7) > 1e-4 ||
+          Math.abs(d[off + 8]! - b8) > 1e-4 || Math.abs(d[off + 9]! - b9) > 1e-4 || Math.abs(d[off + 10]! - b10) > 1e-4 || Math.abs(d[off + 11]! - b11) > 1e-4
+        ) {
+          liftedMovedThisFrame = true;
+          staticCacheValid = false;
+        }
+        return;
+      }
+      slots.setMatrix(s, m);
     },
     setVisible(v) {
       const s = slot();
-      if (s > 0) slots.setVisible(s, v);
+      if (s <= 0) return;
+      if (lifted && slots.isVisible(s) !== v) {
+        liftedMovedThisFrame = true;
+        staticCacheValid = false;
+      }
+      slots.setVisible(s, v);
     },
-    setParams(a, b, c, d) {
+    setParams(a, b = 0, c = 0, d = 0) {
       const s = slot();
-      if (s > 0) slots.setParams(s, a, b, c, d);
-      if (s > 0 && d !== undefined && d < -1.5) capSlots.add(s);
+      if (s > 0) {
+        if (lifted) {
+          const k = s * 16 + 12;
+          const t = slots.data;
+          if (
+            q250(t[k]!) !== q250(a) ||
+            q250(t[k + 1]!) !== q250(b) ||
+            q250(t[k + 2]!) !== q250(c) ||
+            q250(t[k + 3]!) !== q250(d)
+          ) {
+            liftedMovedThisFrame = true;
+            staticCacheValid = false;
+          }
+        }
+        slots.setParams(s, a, b, c, d);
+      }
+      if (s > 0 && d < -1.5) capSlots.add(s);
       else capSlots.delete(s);
     },
     release() {
@@ -1233,12 +1389,18 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
     liftStructure(id) {
       const d = structures.get(id);
       if (!d) return null;
-      const entryOf = () => chunkPools.get(d.chunk)!.pool.entries.get(`s:${id}`);
+      const setEntrySlot = (slot: number): void => {
+        const se = chunkPools.get(d.chunk)!.pool.entries.get(`s:${id}`);
+        if (se) chunkPools.get(d.chunk)!.pool.setSlot(se, slot);
+        const ae = chunkAnimPools.get(d.chunk)!.pool.entries.get(`s:${id}`);
+        if (ae) chunkAnimPools.get(d.chunk)!.pool.setSlot(ae, slot);
+      };
       if (d.slot === 0) {
         d.slot = slots.alloc();
         slots.setKind(d.slot, SLOT_LIFTED);
-        const e = entryOf();
-        if (e) chunkPools.get(d.chunk)!.pool.setSlot(e, d.slot);
+        setEntrySlot(d.slot);
+        liftedMovedThisFrame = true;
+        staticCacheValid = false;
       }
       d.lifts++;
       let held = true;
@@ -1251,11 +1413,13 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
           held = false;
           if (!d.alive || --d.lifts > 0) return;
           // Bake it back: its vertices point at the fixed slot again.
-          const e = entryOf();
-          if (e) chunkPools.get(d.chunk)!.pool.setSlot(e, 0);
+          setEntrySlot(0);
           slots.release(d.slot);
           d.slot = 0;
+          liftedMovedThisFrame = true;
+          staticCacheValid = false;
         },
+        true,
       );
     },
     socket(id) {
@@ -1410,6 +1574,7 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
       // A frame that already rebuilt (mending in life.update, then the flush) spends no second budget.
       const first = !busy;
       busy = true;
+      staticCacheValid = false;
       const t0 = beginRebuild();
       groundMotion.changed(shape, nextShape, lastSeconds ?? 0);
       shape = nextShape;
@@ -1422,6 +1587,7 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
     setDressing(nextDressing) {
       if (!shape) throw new Error('setDressing before setTown');
       busy = true;
+      staticCacheValid = false;
       const t0 = beginRebuild();
       dressing = nextDressing;
       rebuildLayout();
@@ -1594,12 +1760,14 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
       const to = Math.max(0, Math.min(levels.length - 1, Math.round(next)));
       if (to === level) return;
       level = to;
+      staticCacheValid = false;
       applyQuality(levels[to]!);
     },
     setPower(next) {
       power = next;
       if (!fixedQuality) levels = buildLevels(power);
       level = 0;
+      staticCacheValid = false;
       applyQuality(levels[0]!);
       syncGroundSize();
     },
@@ -1861,8 +2029,11 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
           groundStale = true;
         }
       }
+      let groundBakedThisFrame = false;
       if (groundStale && LOOK.ground > 0) {
         groundStale = false;
+        groundBakedThisFrame = true;
+        staticCacheValid = false;
         slots.moved = false;
         slots.urgent = false;
         groundAge = 0;
@@ -1883,27 +2054,85 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
         renderer.render(shadeScene, postCamera);
         mark('ground');
       }
+      if (rebuilt) staticCacheValid = false;
       moverCaps.forEach((c, i) => (c.visible = moverPools[i]!.mesh.visible && capSlots.size > 0));
       surfaceUniforms.uSlab.value = TERRAIN.slabRadius;
       const eyeCamera = lens ? perspCamera : camera;
       const depthBuffer = renderer.state.buffers.depth;
       const reversed = lens !== null && revz;
       const target = lens ? eyeTarget() : town;
-      renderer.setRenderTarget(target.draw);
-      if (reversed) depthBuffer.setReversed(true);
-      renderer.clear(true, true, false);
-      renderer.render(scene, eyeCamera);
-      if (reversed) depthBuffer.setReversed(false);
-      if (unpackScene) {
-        unpackUniforms.tPacked.value = target.draw.texture;
-        renderer.setRenderTarget(target.out);
-        renderer.render(unpackScene, postCamera);
+      const canStaticCache =
+        power.staticCache &&
+        !packed &&
+        !lens &&
+        pending.size === 0 &&
+        !liftedMovedThisFrame &&
+        !rebuilt &&
+        !groundBakedThisFrame &&
+        samePose(shown, goal);
+      liftedMovedThisFrame = false;
+      if (canStaticCache) {
+        const key =
+          `${shown.yaw.toFixed(4)}|${shown.pitch.toFixed(4)}|${shown.zoom.toFixed(4)}|${shown.target[0].toFixed(4)}|${shown.target[1].toFixed(4)}|${shown.target[2].toFixed(4)}` +
+          `|${town.out.width}x${town.out.height}|${pixelRatio}|${superSample}|${styleVersion()}|${bareOn ? 1 : 0}|${power.bakedShaders ? 1 : 0}` +
+          `|${q250(grade.glow)},${q250(grade.stars)},${q250(grade.sea)},${q250(grade.slope)},${q250(grade.cast)}` +
+          `|${q250(grade.tint[0])},${q250(grade.tint[1])},${q250(grade.tint[2])}|${q250(grade.lift[0])},${q250(grade.lift[1])},${q250(grade.lift[2])}|${q250(grade.ink[0])},${q250(grade.ink[1])},${q250(grade.ink[2])}` +
+          `|${sf.on ? 1 : 0},${q250(sf.season[0])},${q250(sf.season[1])},${q250(sf.season[2])},${q250(sf.season[3])}` +
+          `|${q250(sf.trees[0])},${q250(sf.trees[1])},${q250(sf.trees[2])},${q250(sf.trees[3])}` +
+          `|${q250(sf.snow[0])},${q250(sf.snow[1])},${q250(sf.snow[2])},${q250(sf.snow[3])}` +
+          `|${q250(sf.wet[0])},${q250(sf.wet[1])},${q250(sf.wet[2])},${q250(sf.wet[3])}`;
+        const st = staticTownTarget();
+        if (!staticCacheValid || key !== lastStaticKey) {
+          // Cache miss: bake paper + immobile chunk geometry once into staticTown.
+          const dynVis = dynPools.map((p) => p.mesh.visible);
+          const capVis = moverCaps.map((c) => c.visible);
+          paperMesh.visible = true;
+          for (const p of dynPools) p.mesh.visible = false;
+          for (const c of moverCaps) c.visible = false;
+          renderer.setRenderTarget(st.draw);
+          renderer.clear(true, true, false);
+          renderer.render(scene, camera);
+          dynPools.forEach((p, i) => (p.mesh.visible = dynVis[i]!));
+          moverCaps.forEach((c, i) => (c.visible = capVis[i]!));
+          staticCacheValid = true;
+          lastStaticKey = key;
+          staticCacheMisses++;
+        } else {
+          staticCacheHits++;
+        }
+        // Restore cached static MRT + depth into town.draw, then draw only animated/dynamic pools on top.
+        renderer.setRenderTarget(town.draw);
+        renderer.render(staticCopyScene, postCamera);
+        const staticVis = staticPools.map((p) => p.mesh.visible);
+        paperMesh.visible = false;
+        for (const p of staticPools) p.mesh.visible = false;
+        renderer.render(scene, camera);
+        paperMesh.visible = true;
+        staticPools.forEach((p, i) => (p.mesh.visible = staticVis[i]!));
+      } else {
+        renderer.setRenderTarget(target.draw);
+        if (reversed) depthBuffer.setReversed(true);
+        renderer.clear(true, true, false);
+        renderer.render(scene, eyeCamera);
+        if (reversed) depthBuffer.setReversed(false);
+        if (unpackScene) {
+          unpackUniforms.tPacked.value = target.draw.texture;
+          renderer.setRenderTarget(target.out);
+          renderer.render(unpackScene, postCamera);
+        }
       }
       mark('town');
       if (halfInk) {
         renderer.setRenderTarget(inkTarget());
         renderer.render(inkScene, postCamera);
         mark('ink');
+      }
+      if (power.haloDownsample && grade.glow > 0.01 && cu.uHalo.value > 0) {
+        const hrt = haloTarget();
+        haloUniforms.uInvSize.value.set(1 / width, 1 / height);
+        renderer.setRenderTarget(hrt);
+        renderer.render(haloScene, postCamera);
+        mark('halo');
       }
       renderer.setRenderTarget(null);
       renderer.render(postScene, postCamera);
@@ -1939,7 +2168,17 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
     },
 
     stats(): ViewStats {
-      return { drawCalls, triangles, rebuildMs, rebuild: { ...lastSpent }, pending: pending.size, groundBakes, windUploads };
+      return {
+        drawCalls,
+        triangles,
+        rebuildMs,
+        rebuild: { ...lastSpent },
+        pending: pending.size,
+        groundBakes,
+        windUploads,
+        staticCacheHits,
+        staticCacheMisses,
+      };
     },
     pending: () => pending.size,
     spreadMs: () => spreadMs,
@@ -1958,15 +2197,19 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
       heightRT.dispose();
       shadeRT.dispose();
       disposeTarget(town);
+      if (staticTown) disposeTarget(staticTown);
       if (eye) disposeTarget(eye);
       unpackMaterial?.dispose();
       inkRT?.dispose();
+      haloRT?.dispose();
       slotTex.dispose();
       windTex.dispose();
       noiseTex.dispose();
+      baked.dispose();
       screenGeometry.dispose();
-      for (const m of [surfaceMaterial, bareMaterial, moverMaterial, capMaterial, overlayMaterial, paperMaterial, compositeMaterial, inkMaterial, heightMaterial, shadeMaterial, ghostMaterial, ghostComposite]) m.dispose();
-      if (persp) for (const m of Object.values(persp)) m?.dispose();      renderer.dispose();
+      for (const m of [surfaceMaterial, bareMaterial, moverMaterial, capMaterial, overlayMaterial, paperMaterial, compositeMaterial, inkMaterial, haloMaterial, staticCopyMaterial, heightMaterial, shadeMaterial, ghostMaterial, ghostComposite]) m.dispose();
+      if (persp) for (const m of Object.values(persp)) m?.dispose();
+      renderer.dispose();
     },
   };
   // ── a profiler for the measuring tools (src/fly/testing/judder.mjs) ─────────────────────────────
