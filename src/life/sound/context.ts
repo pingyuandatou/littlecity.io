@@ -1,4 +1,4 @@
-import { soundOn } from './volume';
+import { SOUND_VOLUME_DEFAULT, SOUND_VOLUME_KEY, readVolume, soundOn } from './volume';
 
 // The town, the fires and the raids all make sound, and building an AudioContext
 // costs tens of milliseconds inside the player's first tap. They share one, so
@@ -39,6 +39,6 @@ export function suspendSharedAudio(): void {
 export function resumeSharedAudio(): void {
   if (!suspendedByHidden) return;
   suspendedByHidden = false;
-  if (!ac || ac.state === 'closed' || !soundOn()) return;
+  if (!ac || ac.state === 'closed' || !soundOn() || readVolume(SOUND_VOLUME_KEY, SOUND_VOLUME_DEFAULT) <= 0) return;
   if (ac.state === 'suspended') void ac.resume().catch(() => undefined);
 }

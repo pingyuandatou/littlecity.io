@@ -400,4 +400,16 @@ describe('power-aware levels and governor', () => {
     expect(changes).toEqual([]);
     expect(g.level).toBe(0);
   });
+
+  test('idle 12-15fps pacing does not promote quality level back up prematurely', () => {
+    const levels = qualityLevels(2, { maxPixelRatio: 2, allowSuperSample: false });
+    const g = createGovernor(levels.length, 2, (i) => levels[i]!.rough === true);
+    const idleGap = 1000 / 15;
+    g.setTargetFrameMs?.(idleGap);
+    for (let t = 0; t < 60_000; ) {
+      t += idleGap;
+      g.frame(idleGap, false);
+    }
+    expect(g.level).toBe(2);
+  });
 });

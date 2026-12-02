@@ -398,6 +398,9 @@ export function createGovernor(levels: number, start = 0, rough: (level: number)
       slowRun = 0;
       if (trial && clock > trial.until) trial = null;
       if (verdict === 'fast') {
+        // Low-frequency idle pacing (12-15 Hz) proves nothing about active 60 Hz GPU headroom;
+        // only promote quality based on active-rate windows.
+        if (targetFrameMs >= 45) return null;
         fastRun++;
         if (fastRun >= GOVERNOR.fastWindows && level > 0 && clock >= noUpUntil) {
           // After a stall: back to where it was, in one step. (Too much after all: the trial says so.)

@@ -16,17 +16,30 @@ import { ufosOf } from './ufo.system';
 /** The master level with the player's volume for sounds on it (the menu's slider). */
 const level = (): number => 0.5 * readVolume(SOUND_VOLUME_KEY, SOUND_VOLUME_DEFAULT);
 
+interface FireLoop {
+  src: AudioBufferSourceNode;
+  gain: GainNode;
+  last: number;
+  quietFor: number;
+}
+interface UfoLoop {
+  humOsc: OscillatorNode;
+  wob: OscillatorNode;
+  hum: GainNode;
+  rayOsc: OscillatorNode;
+  ray: GainNode;
+  lastHum: number;
+  lastRay: number;
+  lastFreq: number;
+  quietFor: number;
+}
 interface Audio {
   ac: AudioContext;
   master: GainNode;
   noise: AudioBuffer;
-  crackle: GainNode;
-  hiss: GainNode;
-  /** The UFO: a wobbling hum while one is about, a rising tone while its beam is on. */
-  hum: GainNode;
-  humOsc: OscillatorNode;
-  ray: GainNode;
-  rayOsc: OscillatorNode;
+  fire: FireLoop | null;
+  water: FireLoop | null;
+  ufo: UfoLoop | null;
 }
 interface State {
   d: Director;
@@ -70,6 +83,90 @@ function yelps(a: Audio, n: number, from: number, seed: number): void {
 
 const hasAudio = (): boolean => typeof window !== 'undefined' && typeof (window as { AudioContext?: unknown }).AudioContext === 'function';
 
+function stopNoiseLoop(loop: FireLoop | null): null {
+  if (!loop) return null;
+  try {
+    loop.src.stop();
+  } catch {
+    // Already stopped.
+  }
+  loop.src.disconnect();
+  loop.gain.disconnect();
+  return null;
+}
+
+function stopUfoLoop(loop: UfoLoop | null): null {
+  if (!loop) return null;
+  for (const osc of [loop.humOsc, loop.wob, loop.rayOsc]) {
+    try {
+      osc.stop();
+    } catch {
+      // Already stopped.
+    }
+    osc.disconnect();
+  }
+  loop.hum.disconnect();
+  loop.ray.disconnect();
+  return null;
+}
+
+function ensureFireLoop(a: Audio): FireLoop {
+  if (a.fire) return a.fire;
+  const src = a.ac.createBufferSource();
+  src.buffer = a.noise;
+  src.loop = true;
+  const band = a.ac.createBiquadFilter();
+  band.type = 'bandpass';
+  band.frequency.value = 1400;
+  band.Q.value = 0.6;
+  const gain = a.ac.createGain();
+  gain.gain.value = 0;
+  src.connect(band).connect(gain).connect(a.master);
+  src.start();
+  return (a.fire = { src, gain, last: 0, quietFor: 0 });
+}
+
+function ensureWaterLoop(a: Audio): FireLoop {
+  if (a.water) return a.water;
+  const src = a.ac.createBufferSource();
+  src.buffer = a.noise;
+  src.loop = true;
+  src.playbackRate.value = 1.3;
+  const high = a.ac.createBiquadFilter();
+  high.type = 'highpass';
+  high.frequency.value = 2600;
+  const gain = a.ac.createGain();
+  gain.gain.value = 0;
+  src.connect(high).connect(gain).connect(a.master);
+  src.start(0, 0.4);
+  return (a.water = { src, gain, last: 0, quietFor: 0 });
+}
+
+function ensureUfoLoop(a: Audio): UfoLoop {
+  if (a.ufo) return a.ufo;
+  const humOsc = a.ac.createOscillator();
+  humOsc.type = 'triangle';
+  humOsc.frequency.value = 92;
+  const wob = a.ac.createOscillator();
+  wob.frequency.value = 5.5;
+  const wobDepth = a.ac.createGain();
+  wobDepth.gain.value = 9;
+  wob.connect(wobDepth).connect(humOsc.frequency);
+  const hum = a.ac.createGain();
+  hum.gain.value = 0;
+  humOsc.connect(hum).connect(a.master);
+  humOsc.start();
+  wob.start();
+  const rayOsc = a.ac.createOscillator();
+  rayOsc.type = 'sine';
+  rayOsc.frequency.value = 300;
+  const ray = a.ac.createGain();
+  ray.gain.value = 0;
+  rayOsc.connect(ray).connect(a.master);
+  rayOsc.start();
+  return (a.ufo = { humOsc, wob, hum, rayOsc, ray, lastHum: 0, lastRay: 0, lastFreq: 300, quietFor: 0 });
+}
+
 function start(st: State): void {
   if (st.audio) {
     void st.audio.ac.resume();
@@ -81,52 +178,9 @@ function start(st: State): void {
   master.gain.value = level();
   master.connect(ac.destination);
   const noise = noiseBuffer(ac, 0x6d15);
-  // The crackle: noise through a band in the middle, its level following the fire.
-  const fireSrc = ac.createBufferSource();
-  fireSrc.buffer = noise;
-  fireSrc.loop = true;
-  const band = ac.createBiquadFilter();
-  band.type = 'bandpass';
-  band.frequency.value = 1400;
-  band.Q.value = 0.6;
-  const crackle = ac.createGain();
-  crackle.gain.value = 0;
-  fireSrc.connect(band).connect(crackle).connect(master);
-  fireSrc.start();
-  // The hiss of water on a fire: high noise.
-  const waterSrc = ac.createBufferSource();
-  waterSrc.buffer = noise;
-  waterSrc.loop = true;
-  waterSrc.playbackRate.value = 1.3;
-  const high = ac.createBiquadFilter();
-  high.type = 'highpass';
-  high.frequency.value = 2600;
-  const hiss = ac.createGain();
-  hiss.gain.value = 0;
-  waterSrc.connect(high).connect(hiss).connect(master);
-  waterSrc.start(0, 0.4);
-  // The UFO's hum: a low square-ish tone wobbled by a slow one; and its beam's tone, which rises.
-  const humOsc = ac.createOscillator();
-  humOsc.type = 'triangle';
-  humOsc.frequency.value = 92;
-  const wob = ac.createOscillator();
-  wob.frequency.value = 5.5;
-  const wobDepth = ac.createGain();
-  wobDepth.gain.value = 9;
-  wob.connect(wobDepth).connect(humOsc.frequency);
-  const hum = ac.createGain();
-  hum.gain.value = 0;
-  humOsc.connect(hum).connect(master);
-  humOsc.start();
-  wob.start();
-  const rayOsc = ac.createOscillator();
-  rayOsc.type = 'sine';
-  rayOsc.frequency.value = 300;
-  const ray = ac.createGain();
-  ray.gain.value = 0;
-  rayOsc.connect(ray).connect(master);
-  rayOsc.start();
-  st.audio = { ac, master, noise, crackle, hiss, hum, humOsc, ray, rayOsc };
+  // Continuous disaster loops (fire crackle, water hiss, UFO hum/ray) are created on demand
+  // and torn down once quiet so an idle town keeps zero mischief audio nodes running.
+  st.audio = { ac, master, noise, fire: null, water: null, ufo: null };
 }
 
 /** A UFO shooting off: a quick rising zip. */
@@ -347,8 +401,38 @@ export default defineSystem<State>({
     for (const b of st.d.engine.burning()) heat += b.intensity;
     let hoses = 0;
     for (const b of st.d.brigades?.values() ?? []) hoses += b.aim.size;
-    a.crackle.gain.setTargetAtTime(Math.min(0.09, 0.02 * Math.sqrt(heat)), t, 0.3);
-    a.hiss.gain.setTargetAtTime(Math.min(0.05, 0.018 * hoses), t, 0.3);
+    const fireTarget = heat > 0 ? Math.min(0.09, 0.02 * Math.sqrt(heat)) : 0;
+    if (fireTarget > 0) {
+      const fl = ensureFireLoop(a);
+      fl.quietFor = 0;
+      if (Math.abs(fireTarget - fl.last) > 1e-4) {
+        fl.last = fireTarget;
+        fl.gain.gain.setTargetAtTime(fireTarget, t, 0.3);
+      }
+    } else if (a.fire) {
+      if (a.fire.last !== 0) {
+        a.fire.last = 0;
+        a.fire.gain.gain.setTargetAtTime(0, t, 0.3);
+      }
+      a.fire.quietFor += dt;
+      if (a.fire.quietFor >= 1.2) a.fire = stopNoiseLoop(a.fire);
+    }
+    const waterTarget = hoses > 0 ? Math.min(0.05, 0.018 * hoses) : 0;
+    if (waterTarget > 0) {
+      const wl = ensureWaterLoop(a);
+      wl.quietFor = 0;
+      if (Math.abs(waterTarget - wl.last) > 1e-4) {
+        wl.last = waterTarget;
+        wl.gain.gain.setTargetAtTime(waterTarget, t, 0.3);
+      }
+    } else if (a.water) {
+      if (a.water.last !== 0) {
+        a.water.last = 0;
+        a.water.gain.gain.setTargetAtTime(0, t, 0.3);
+      }
+      a.water.quietFor += dt;
+      if (a.water.quietFor >= 1.2) a.water = stopNoiseLoop(a.water);
+    }
     // Crackles: little pops now and then, more for a bigger fire.
     st.crackleIn -= dt;
     if (heat > 0.05 && st.crackleIn <= 0) {
@@ -358,23 +442,53 @@ export default defineSystem<State>({
     // The UFO: one hum while any is about (however many), one beam tone rising while any lifts somebody, a zip as one shoots off.
     const ufos = st.stage ? ufosOf(st.stage) : null;
     let about = 0, beaming = 0;
-    const live = new Set<number>();
-    for (const u of ufos?.saucers ?? []) {
-      live.add(u.n);
-      if (u.phase !== 'gone' && u.phase !== 'done') about++;
-      if (u.beam > 0.05) beaming = Math.max(beaming, u.phase === 'lift' ? Math.min(1, u.t / 3) : 0.3);
-      const was = st.ufoPhases.get(u.n);
-      // (Many going at once: a zip at most every 0.3 s, never a pile of them.)
-      if (was !== u.phase && (u.phase === 'away' || u.phase === 'leave') && t >= st.zipAt) {
-        zip(a);
-        st.zipAt = t + 0.3;
+    const saucers = ufos?.saucers ?? [];
+    if (saucers.length > 0 || st.ufoPhases.size > 0) {
+      const live = new Set<number>();
+      for (const u of saucers) {
+        live.add(u.n);
+        if (u.phase !== 'gone' && u.phase !== 'done') about++;
+        if (u.beam > 0.05) beaming = Math.max(beaming, u.phase === 'lift' ? Math.min(1, u.t / 3) : 0.3);
+        const was = st.ufoPhases.get(u.n);
+        // (Many going at once: a zip at most every 0.3 s, never a pile of them.)
+        if (was !== u.phase && (u.phase === 'away' || u.phase === 'leave') && t >= st.zipAt) {
+          zip(a);
+          st.zipAt = t + 0.3;
+        }
+        st.ufoPhases.set(u.n, u.phase);
       }
-      st.ufoPhases.set(u.n, u.phase);
+      for (const n of [...st.ufoPhases.keys()]) if (!live.has(n)) st.ufoPhases.delete(n);
     }
-    for (const n of [...st.ufoPhases.keys()]) if (!live.has(n)) st.ufoPhases.delete(n);
-    a.hum.gain.setTargetAtTime(about > 0 ? 0.035 : 0, t, 0.25);
-    a.ray.gain.setTargetAtTime(beaming > 0 ? 0.03 : 0, t, 0.12);
-    a.rayOsc.frequency.setTargetAtTime(300 + beaming * 500, t, 0.2);
+    const humTarget = about > 0 ? 0.035 : 0;
+    const rayTarget = beaming > 0 ? 0.03 : 0;
+    const rayFreq = 300 + beaming * 500;
+    if (humTarget > 0 || rayTarget > 0) {
+      const ul = ensureUfoLoop(a);
+      ul.quietFor = 0;
+      if (Math.abs(humTarget - ul.lastHum) > 1e-4) {
+        ul.lastHum = humTarget;
+        ul.hum.gain.setTargetAtTime(humTarget, t, 0.25);
+      }
+      if (Math.abs(rayTarget - ul.lastRay) > 1e-4) {
+        ul.lastRay = rayTarget;
+        ul.ray.gain.setTargetAtTime(rayTarget, t, 0.12);
+      }
+      if (Math.abs(rayFreq - ul.lastFreq) > 0.5) {
+        ul.lastFreq = rayFreq;
+        ul.rayOsc.frequency.setTargetAtTime(rayFreq, t, 0.2);
+      }
+    } else if (a.ufo) {
+      if (a.ufo.lastHum !== 0) {
+        a.ufo.lastHum = 0;
+        a.ufo.hum.gain.setTargetAtTime(0, t, 0.25);
+      }
+      if (a.ufo.lastRay !== 0) {
+        a.ufo.lastRay = 0;
+        a.ufo.ray.gain.setTargetAtTime(0, t, 0.12);
+      }
+      a.ufo.quietFor += dt;
+      if (a.ufo.quietFor >= 1.0) a.ufo = stopUfoLoop(a.ufo);
+    }
     // The alarm bell: a quick ding-ding while a fire has just started.
     if (t < st.bellUntil && t >= st.bellAt) {
       st.bellAt = t + 0.42;
@@ -383,7 +497,12 @@ export default defineSystem<State>({
   },
   dispose(st) {
     for (const off of st.off) off();
-    if (st.audio) releaseAudio();
+    if (st.audio) {
+      st.audio.fire = stopNoiseLoop(st.audio.fire);
+      st.audio.water = stopNoiseLoop(st.audio.water);
+      st.audio.ufo = stopUfoLoop(st.audio.ufo);
+      releaseAudio();
+    }
     st.audio = null;
   },
 });

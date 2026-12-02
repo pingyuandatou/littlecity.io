@@ -72,13 +72,16 @@ export function createMusic(urls: readonly string[] = PIECES.map((name) => `${im
   const round = nextRound(null, urls.length, random);
   let track = round.shift() ?? 0;
 
+  const suspendContext = (): void => {
+    if (context && context.state === 'running') void context.suspend().catch(() => undefined);
+  };
   const setLevel = (seconds: number): void => {
     if (gain && context) gain.gain.setTargetAtTime(volume, context.currentTime, seconds / 3);
     else if (element) element.volume = volume;
   };
   const play = (): void => {
     if (!element || volume <= 0 || document.hidden || resting) return;
-    void context?.resume();
+    if (context && context.state === 'suspended') void context.resume().catch(() => undefined);
     // A refusal (no gesture yet, the file missing) is not an error: the next gesture tries again.
     void element.play().catch(() => undefined);
   };
@@ -87,6 +90,7 @@ export function createMusic(urls: readonly string[] = PIECES.map((name) => `${im
     if (!element) return;
     resting = true;
     missing = false;
+    suspendContext();
     if (round.length === 0) round.push(...nextRound(track, urls.length, random));
     track = round.shift() ?? 0;
     element.src = urls[track]!;
@@ -140,6 +144,7 @@ export function createMusic(urls: readonly string[] = PIECES.map((name) => `${im
     if (volume <= 0) {
       setLevel(0.2);
       element?.pause();
+      suspendContext();
       return;
     }
     if (!element) {
@@ -158,8 +163,10 @@ export function createMusic(urls: readonly string[] = PIECES.map((name) => `${im
     apply();
   };
   const visibility = (): void => {
-    if (document.hidden) element?.pause();
-    else play();
+    if (document.hidden) {
+      element?.pause();
+      suspendContext();
+    } else play();
   };
   window.addEventListener('pointerdown', gesture);
   window.addEventListener('keydown', gesture);

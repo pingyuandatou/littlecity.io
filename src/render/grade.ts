@@ -6,6 +6,7 @@
 // drawing on dark blue paper, not a dimmed 3D scene: the line stays the
 // darkest thing on the page and the lit windows are the brightest.
 
+import { styleVersion } from '@/core/style';
 import { parseColor } from '@/gen/mesh';
 import type { TimeSignal } from '@/life/api';
 import { partPhases } from '@/life/signals';
@@ -61,13 +62,19 @@ interface Key {
   slope: number;
   cast: number;
 }
+let cachedKeysVersion = -1;
+let cachedKeys: Record<'day' | 'dusk' | 'night' | 'dawn', Key> | null = null;
 function keys(): Record<'day' | 'dusk' | 'night' | 'dawn', Key> {
-  return {
+  const v = styleVersion();
+  if (cachedKeys && cachedKeysVersion === v) return cachedKeys;
+  cachedKeysVersion = v;
+  cachedKeys = {
     day: { tint: rgb(GRADE.dayTint), shade: rgb(GRADE.dayShade), chroma: GRADE.dayChroma, contrast: GRADE.dayContrast, sea: GRADE.daySea, lift: rgb(GRADE.dayLift), ink: rgb(GRADE.dayInk), sat: GRADE.daySat, slope: GRADE.daySlope, cast: GRADE.dayCast },
     dusk: { tint: rgb(GRADE.duskTint), shade: rgb(GRADE.duskShade), chroma: GRADE.duskChroma, contrast: GRADE.duskContrast, sea: GRADE.duskSea, lift: rgb(GRADE.duskLift), ink: rgb(GRADE.duskInk), sat: GRADE.duskSat, slope: GRADE.duskSlope, cast: GRADE.duskCast },
     night: { tint: rgb(GRADE.nightTint), shade: rgb(GRADE.nightShade), chroma: GRADE.nightChroma, contrast: GRADE.nightContrast, sea: GRADE.nightSea, lift: rgb(GRADE.nightLift), ink: rgb(GRADE.nightInk), sat: GRADE.nightSat, slope: GRADE.nightSlope, cast: GRADE.nightCast },
     dawn: { tint: rgb(GRADE.dawnTint), shade: rgb(GRADE.dawnShade), chroma: GRADE.dawnChroma, contrast: GRADE.dawnContrast, sea: GRADE.dawnSea, lift: rgb(GRADE.dawnLift), ink: rgb(GRADE.dawnInk), sat: GRADE.dawnSat, slope: GRADE.dawnSlope, cast: GRADE.dawnCast },
   };
+  return cachedKeys;
 }
 const blend = (a: Key, b: Key, t: number): Key => ({
   tint: mix(a.tint, b.tint, t),

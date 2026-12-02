@@ -62,6 +62,7 @@ interface State {
   pops: number;
   lastNote: number;
   windAt: number;
+  lastWindGain: number;
   /** L57: the last wedding peal rung (life seconds), so each is heard once. */
   peal: number | null;
   off: (() => void)[];
@@ -140,7 +141,7 @@ export default defineSystem<State>({
   id: 'sound',
   order: 100,
   create(ctx) {
-    const state: State = { wanted: false, audio: null, shape: null, prev: null, gullIn: gullGap(ctx.seed, 0), gulls: 0, pops: 0, lastNote: -1, windAt: 0, peal: null, off: [] };
+    const state: State = { wanted: false, audio: null, shape: null, prev: null, gullIn: gullGap(ctx.seed, 0), gulls: 0, pops: 0, lastNote: -1, windAt: 0, lastWindGain: -1, peal: null, off: [] };
     if (!hasAudio()) return state;
     state.wanted = readWanted();
     // The first gesture with sound on starts it (browsers allow audio only from a gesture).
@@ -156,7 +157,18 @@ export default defineSystem<State>({
     window.addEventListener('keydown', gesture);
     const volume = (e: Event): void => {
       const a = state.audio;
-      if (a && state.wanted) a.master.gain.setTargetAtTime(MASTER * (e as CustomEvent<number>).detail, a.ac.currentTime, 0.08);
+      const v = (e as CustomEvent<number>).detail;
+      if (!a || !state.wanted) return;
+      a.master.gain.setTargetAtTime(MASTER * v, a.ac.currentTime, 0.08);
+      if (v <= 0) {
+        setTimeout(() => {
+          if (state.audio && readVolume(SOUND_VOLUME_KEY, SOUND_VOLUME_DEFAULT) <= 0 && state.audio.ac.state === 'running') {
+            void state.audio.ac.suspend().catch(() => undefined);
+          }
+        }, 400);
+      } else if (a.ac.state === 'suspended') {
+        void a.ac.resume().catch(() => undefined);
+      }
     };
     window.addEventListener('lc:sound', toggle);
     window.addEventListener(SOUND_VOLUME_EVENT, volume);
@@ -220,7 +232,11 @@ export default defineSystem<State>({
     if (state.windAt <= 0) {
       state.windAt = 0.15;
       const w = signals.wind(24, 24).strength;
-      a.wind.gain.setTargetAtTime(0.012 + 0.05 * w * w, a.ac.currentTime, 0.25);
+      const target = 0.012 + 0.05 * w * w;
+      if (Math.abs(target - state.lastWindGain) > 1e-4) {
+        state.lastWindGain = target;
+        a.wind.gain.setTargetAtTime(target, a.ac.currentTime, 0.25);
+      }
     }
     // Gulls, now and then, by day.
     state.gullIn -= dt;

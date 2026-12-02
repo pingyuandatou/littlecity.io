@@ -195,4 +195,72 @@ describe('the player', () => {
     expect(audio.src).toBe(playing);
     music.dispose();
   });
+
+  test('suspends its Web Audio context while hidden, muted, volume 0, and resting between tracks', () => {
+    let suspends = 0;
+    let resumes = 0;
+    class FakeAudioContext {
+      state: AudioContextState = 'running';
+      currentTime = 0;
+      destination = {};
+      createGain() {
+        return { gain: { value: 0, setTargetAtTime: () => undefined }, connect: () => ({}) };
+      }
+      createMediaElementSource() {
+        return { connect: (n: unknown) => n };
+      }
+      suspend() {
+        suspends++;
+        this.state = 'suspended';
+        return Promise.resolve();
+      }
+      resume() {
+        resumes++;
+        this.state = 'running';
+        return Promise.resolve();
+      }
+      close() {
+        this.state = 'closed';
+        return Promise.resolve();
+      }
+    }
+    const docListeners = new Map<string, (() => void)[]>();
+    const fakeDoc = {
+      hidden: false,
+      addEventListener: (t: string, fn: () => void) => docListeners.set(t, [...(docListeners.get(t) ?? []), fn]),
+      removeEventListener: () => undefined,
+    };
+    const fakeWin = Object.assign(new EventTarget(), { AudioContext: FakeAudioContext });
+    vi.stubGlobal('window', fakeWin);
+    vi.stubGlobal('document', fakeDoc);
+
+    const music = createMusic(URLS, seeded(9));
+    fakeWin.dispatchEvent(new Event('pointerdown'));
+    const audio = FakeAudio.made[0]!;
+    expect(suspends).toBe(0);
+
+    // Tab hidden -> suspends AudioContext
+    fakeDoc.hidden = true;
+    for (const fn of docListeners.get('visibilitychange') ?? []) fn();
+    expect(suspends).toBe(1);
+
+    // Tab visible -> resumes AudioContext
+    fakeDoc.hidden = false;
+    for (const fn of docListeners.get('visibilitychange') ?? []) fn();
+    expect(resumes).toBe(1);
+
+    // Track ends -> 24s rest suspends AudioContext; next track resumes it
+    audio.emit('ended');
+    expect(suspends).toBe(2);
+    vi.advanceTimersByTime(24_000);
+    expect(resumes).toBe(2);
+
+    // Volume 0 -> suspends AudioContext; restoring volume resumes it
+    fakeWin.dispatchEvent(new CustomEvent('lc:music-volume', { detail: 0 }));
+    expect(suspends).toBe(3);
+    fakeWin.dispatchEvent(new CustomEvent('lc:music-volume', { detail: 0.5 }));
+    expect(resumes).toBe(3);
+
+    music.dispose();
+  });
 });

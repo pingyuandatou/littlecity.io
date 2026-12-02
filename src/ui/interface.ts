@@ -106,6 +106,8 @@ export interface InterfaceHost {
   /** Graphics/power tier (src/render/power.ts): the mode in use, and switching tiers live. Without it, no menu entry. */
   power?(): PowerMode;
   setPower?(mode: PowerMode): void;
+  /** Wakes the foreground loop immediately from Idle Timer or Deep-Sleep ('single' for a one-frame preview update). */
+  wake?(kind?: 'active' | 'single'): void;
 }
 
 export interface Interface {
@@ -118,6 +120,10 @@ export interface Interface {
   readonly guide: Guide;
   /** Fly mode (design section 7, "Fly mode"). main.ts calls fly.frame before each frame is drawn. */
   readonly fly: FlyMode;
+  /** True while a deferred ghost preview or camera recentre glide still needs frames. */
+  readonly pendingVisual: boolean;
+  /** True while a full-screen phone sheet (e.g. Almanac guide) occludes the 3D town. */
+  readonly occluded: boolean;
   /** The dressing for the newest world arrived (the guide's ticks for lamps, laundry and parks), and the town it is for. */
   dressed(dressing: DressingPlan, shape?: ShapePlan): void;
   /** L57: glides the camera to look at a place (as Escape glides back to the whole island). */
@@ -1232,6 +1238,7 @@ export function createInterface(host: InterfaceHost): Interface {
       hoverAt = { x, y };
       if (handHeld()) canvas.style.cursor = hand.hover(x, y) ? 'grab' : '';
       ghostPace.want();
+      host.wake?.('single');
     },
     hoverEnd() {
       hand.hoverEnd();
@@ -1239,6 +1246,7 @@ export function createInterface(host: InterfaceHost): Interface {
       shownRun = null;
       setGhost(null, '');
       showCount();
+      host.wake?.('single');
     },
     // A land tool held: a drag that starts on the land shapes it; one that starts on the sea turns the view.
     dragPaints(x, y) {
@@ -1637,6 +1645,12 @@ export function createInterface(host: InterfaceHost): Interface {
     growth,
     guide,
     fly,
+    get pendingVisual() {
+      return ghostPace.pending || recentre !== null;
+    },
+    get occluded() {
+      return phones.matches && guide.isOpen;
+    },
     dressed(dressing, shape) {
       collector.dressed(shape ?? game.shape, dressing);
       guide.dressed(dressing);
@@ -1647,6 +1661,7 @@ export function createInterface(host: InterfaceHost): Interface {
     glideTo(target, zoom) {
       const now = view.getCamera();
       startRecentre({ ...now, target: [target[0], target[1], target[2]], zoom: Math.max(now.zoom, zoom ?? 0) });
+      host.wake?.('active');
     },
     beforeRender() {
       ghostPace.frame(updateGhost);
@@ -1677,6 +1692,7 @@ export function createInterface(host: InterfaceHost): Interface {
       guide.townChanged();
       welcome.townChanged();
       if (hoverAt) ghostPace.want();
+      host.wake?.('active');
     },
     debug: () => ({
       item: tray.state.item,

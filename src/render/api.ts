@@ -80,6 +80,10 @@ export interface ViewStats {
   staticCacheHits?: number;
   /** Number of times the static G-buffer cache was baked or re-baked. */
   staticCacheMisses?: number;
+  /** Number of frames that bypassed the static G-buffer cache and drew directly. */
+  staticCacheBypasses?: number;
+  /** Total bytes uploaded for the instance slot texture since view creation. */
+  slotUploadBytes?: number;
 }
 
 export interface ViewOptions {

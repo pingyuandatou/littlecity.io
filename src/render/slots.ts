@@ -45,17 +45,29 @@ export class SlotTable {
   moved = true;
   /** Set when a lifted structure moved (a landing bounce): its grounding must follow at once. */
   urgent = true;
+  /** World-unit error budget for routine grounded-prop moves (0 = strict exact touch). */
+  private groundTolerance = 0;
   private free: number[] = [];
   private next = 1;
   /** The true matrix of each slot (12 floats), kept while a slot is hidden. */
   private matrix = new Float32Array(this.rows * SLOT_COLS * 12);
+  /** 1 once setMatrix() has explicitly placed this slot since alloc/reset. */
+  private placed = new Uint8Array(this.rows * SLOT_COLS);
+  /** Matrix of each grounded slot at the last grounding bake, for drift-free threshold checks. */
+  private baked = new Float32Array(this.rows * SLOT_COLS * 12);
+  private bakedValid = new Uint8Array(this.rows * SLOT_COLS);
+  /** Local bounding radius of each slot's mesh (world units), used with groundTolerance. */
+  private radius = new Float32Array(this.rows * SLOT_COLS);
   private hidden = new Uint8Array(this.rows * SLOT_COLS);
   /** Slots of things that are kept out of the grounding picture (actors, spawned things). */
   private aloof = new Uint8Array(this.rows * SLOT_COLS);
   /** What moving a slot means for the grounding picture: SLOT_GROUNDED, SLOT_AIR or SLOT_LIFTED. */
   private kind = new Uint8Array(this.rows * SLOT_COLS);
+  /** One byte per texture row (64 slots/row) set when `data` in that row changed. */
+  private dirtyRows = new Uint8Array(this.rows);
 
   constructor() {
+    this.radius.fill(0.35);
     this.reset(0);
   }
 
@@ -82,12 +94,64 @@ export class SlotTable {
     this.free.push(slot);
   }
 
+  setGroundTolerance(tolerance: number): void {
+    this.groundTolerance = tolerance > 0 ? tolerance : 0;
+  }
+
+  setRadius(slot: number, r: number): void {
+    if (slot <= 0 || slot >= this.capacity) return;
+    this.radius[slot] = r > 0 ? r : 0.35;
+  }
+
+  /** Snapshots all currently visible grounded slot matrices as the reference for the last ground bake. */
+  snapshotGround(): void {
+    const n = this.next;
+    for (let s = 1; s < n; s++) {
+      if (this.aloof[s] || this.kind[s] !== SLOT_GROUNDED || this.hidden[s]) continue;
+      const k = s * 12;
+      for (let i = 0; i < 12; i++) this.baked[k + i] = this.matrix[k + i]!;
+      this.bakedValid[s] = 1;
+    }
+  }
+
+  /** Coalesces dirty texture rows into minimal `[startRow, rowCount]` spans and clears dirty state. */
+  takeDirtyRows(): [startRow: number, rowCount: number][] {
+    const spans: [number, number][] = [];
+    const dr = this.dirtyRows;
+    let start = -1;
+    for (let r = 0; r < this.rows; r++) {
+      if (dr[r]) {
+        dr[r] = 0;
+        if (start < 0) start = r;
+      } else if (start >= 0) {
+        spans.push([start, r - start]);
+        start = -1;
+      }
+    }
+    if (start >= 0) spans.push([start, this.rows - start]);
+    this.dirty = false;
+    return spans;
+  }
+
   setMatrix(slot: number, m: Mat4Like): void {
     const k = slot * 12;
     const t = this.matrix;
-    t[k] = m[0]!; t[k + 1] = m[4]!; t[k + 2] = m[8]!; t[k + 3] = m[12]!;
-    t[k + 4] = m[1]!; t[k + 5] = m[5]!; t[k + 6] = m[9]!; t[k + 7] = m[13]!;
-    t[k + 8] = m[2]!; t[k + 9] = m[6]!; t[k + 10] = m[10]!; t[k + 11] = m[14]!;
+    const m0 = Math.fround(m[0]!), m1 = Math.fround(m[4]!), m2 = Math.fround(m[8]!), m3 = Math.fround(m[12]!);
+    const m4 = Math.fround(m[1]!), m5 = Math.fround(m[5]!), m6 = Math.fround(m[9]!), m7 = Math.fround(m[13]!);
+    const m8 = Math.fround(m[2]!), m9 = Math.fround(m[6]!), m10 = Math.fround(m[10]!), m11 = Math.fround(m[14]!);
+    if (
+      this.placed[slot] &&
+      this.kind[slot] !== SLOT_LIFTED &&
+      t[k] === m0 && t[k + 1] === m1 && t[k + 2] === m2 && t[k + 3] === m3 &&
+      t[k + 4] === m4 && t[k + 5] === m5 && t[k + 6] === m6 && t[k + 7] === m7 &&
+      t[k + 8] === m8 && t[k + 9] === m9 && t[k + 10] === m10 && t[k + 11] === m11
+    ) {
+      return;
+    }
+    this.placed[slot] = 1;
+    t[k] = m0; t[k + 1] = m1; t[k + 2] = m2; t[k + 3] = m3;
+    t[k + 4] = m4; t[k + 5] = m5; t[k + 6] = m6; t[k + 7] = m7;
+    t[k + 8] = m8; t[k + 9] = m9; t[k + 10] = m10; t[k + 11] = m11;
     if (!this.hidden[slot]) this.write(slot);
   }
 
@@ -103,12 +167,13 @@ export class SlotTable {
   setVisible(slot: number, visible: boolean): void {
     if (!!this.hidden[slot] === !visible) return;
     this.hidden[slot] = visible ? 0 : 1;
-    if (visible) this.write(slot);
+    this.bakedValid[slot] = 0;
+    if (visible) this.write(slot, true);
     else {
       // A zero matrix collapses every vertex of the slot to one point: nothing is drawn.
       this.data.fill(0, slot * FLOATS, slot * FLOATS + 12);
-      this.dirty = true;
-      this.touch(slot);
+      this.markDirty(slot);
+      this.touch(slot, true);
     }
   }
 
@@ -119,25 +184,63 @@ export class SlotTable {
   setParams(slot: number, a: number, b = 0, c = 0, d = 0): void {
     const k = slot * FLOATS + 12;
     const t = this.data;
-    if (t[k] === a && t[k + 1] === b && t[k + 2] === c && t[k + 3] === d) return;
-    t[k] = a; t[k + 1] = b; t[k + 2] = c; t[k + 3] = d;
-    this.dirty = true;
+    const fa = Math.fround(a), fb = Math.fround(b), fc = Math.fround(c), fd = Math.fround(d);
+    if (t[k] === fa && t[k + 1] === fb && t[k + 2] === fc && t[k + 3] === fd) return;
+    t[k] = fa; t[k + 1] = fb; t[k + 2] = fc; t[k + 3] = fd;
+    this.markDirty(slot);
   }
 
-  private write(slot: number): void {
+  private markDirty(slot: number): void {
+    this.dirty = true;
+    this.dirtyRows[slot >> 6] = 1;
+  }
+
+  private write(slot: number, forceGround = false): void {
     // By hand: some hundreds a frame, and a subarray is an object each time.
     const from = this.matrix, to = this.data;
     for (let i = 0, a = slot * 12, b = slot * FLOATS; i < 12; i++) to[b + i] = from[a + i]!;
-    this.dirty = true;
-    this.touch(slot);
+    this.markDirty(slot);
+    this.touch(slot, forceGround);
   }
 
-  private touch(slot: number): void {
+  private touch(slot: number, force = false): void {
     if (this.aloof[slot]) return;
     const k = this.kind[slot];
     if (k === SLOT_AIR) return;
-    this.moved = true;
-    if (k === SLOT_LIFTED) this.urgent = true;
+    if (k === SLOT_LIFTED) {
+      this.moved = true;
+      this.urgent = true;
+      return;
+    }
+    if (force || this.groundTolerance <= 0 || !this.bakedValid[slot]) {
+      this.moved = true;
+      return;
+    }
+    const off = slot * 12;
+    const m = this.matrix;
+    const b = this.baked;
+    const dx = m[off + 3]! - b[off + 3]!;
+    const dy = m[off + 7]! - b[off + 7]!;
+    const dz = m[off + 11]! - b[off + 11]!;
+    const r = this.radius[slot]!;
+    const rotXZ =
+      r *
+      Math.max(
+        Math.hypot(m[off]! - b[off]!, m[off + 8]! - b[off + 8]!),
+        Math.hypot(m[off + 1]! - b[off + 1]!, m[off + 9]! - b[off + 9]!),
+        Math.hypot(m[off + 2]! - b[off + 2]!, m[off + 10]! - b[off + 10]!),
+      );
+    const rotY =
+      r *
+      Math.max(
+        Math.abs(m[off + 4]! - b[off + 4]!),
+        Math.abs(m[off + 5]! - b[off + 5]!),
+        Math.abs(m[off + 6]! - b[off + 6]!),
+      );
+    const tol = this.groundTolerance;
+    if (Math.hypot(dx, dz) + rotXZ > tol || Math.abs(dy) + rotY > tol * 0.6) {
+      this.moved = true;
+    }
   }
 
   private reset(slot: number): void {
@@ -146,9 +249,12 @@ export class SlotTable {
     this.matrix[k] = 1;
     this.matrix[k + 5] = 1;
     this.matrix[k + 10] = 1;
+    this.placed[slot] = 0;
+    this.bakedValid[slot] = 0;
+    this.radius[slot] = 0.35;
     this.hidden[slot] = 0;
     this.kind[slot] = SLOT_GROUNDED;
-    this.write(slot);
+    this.write(slot, true);
     this.data.set(DEFAULT_PARAMS, slot * FLOATS + 12);
   }
 
@@ -160,6 +266,19 @@ export class SlotTable {
     const matrix = new Float32Array(this.capacity * 12);
     matrix.set(this.matrix);
     this.matrix = matrix;
+    const placed = new Uint8Array(this.capacity);
+    placed.set(this.placed);
+    this.placed = placed;
+    const baked = new Float32Array(this.capacity * 12);
+    baked.set(this.baked);
+    this.baked = baked;
+    const bakedValid = new Uint8Array(this.capacity);
+    bakedValid.set(this.bakedValid);
+    this.bakedValid = bakedValid;
+    const radius = new Float32Array(this.capacity);
+    radius.fill(0.35);
+    radius.set(this.radius);
+    this.radius = radius;
     const hidden = new Uint8Array(this.capacity);
     hidden.set(this.hidden);
     this.hidden = hidden;
@@ -169,6 +288,9 @@ export class SlotTable {
     const kind = new Uint8Array(this.capacity);
     kind.set(this.kind);
     this.kind = kind;
+    const dirtyRows = new Uint8Array(this.rows);
+    dirtyRows.fill(1);
+    this.dirtyRows = dirtyRows;
     this.generation++;
     this.dirty = true;
   }

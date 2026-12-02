@@ -122,10 +122,13 @@ export function ghostForRun(run: Run, host: GhostHost): Ghost | null {
  * resolve, so a stream of pointer moves must not each pay it, and a frame that
  * already carried a dressing gives the ghost up until the next one.
  */
-export function createGhostPace(): { want(): void; heavy(): void; frame(run: () => void): void } {
+export function createGhostPace(): { want(): void; heavy(): void; frame(run: () => void): void; readonly pending: boolean } {
   let wanted = false;
   let carriedDressing = false;
   return {
+    get pending() {
+      return wanted;
+    },
     want: () => { wanted = true; },
     heavy: () => { carriedDressing = true; },
     frame(run) {

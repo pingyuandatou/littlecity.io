@@ -70,6 +70,8 @@ export interface FlyMode {
   readonly el: HTMLElement;
   /** Flying, or gliding in or out. */
   readonly active: boolean;
+  /** True while the fly camera is actively gliding, turning, or moving (false when hovering still). */
+  readonly moving: boolean;
   readonly phase: FlyPhase;
   /** Takes off from the camera as it is. False if fly mode is already on. */
   enter(): boolean;
@@ -393,6 +395,13 @@ export function createFly(host: FlyHost): FlyMode {
     el: layer,
     get active() {
       return phase !== 'off';
+    },
+    get moving() {
+      if (phase === 'off') return false;
+      if (phase === 'in' || phase === 'out') return true;
+      if (keys.size > 0 || lookSum.dx !== 0 || lookSum.dy !== 0) return true;
+      if (flight && Math.hypot(flight.vel[0], flight.vel[1], flight.vel[2]) > 1e-3) return true;
+      return false;
     },
     get phase() {
       return phase;

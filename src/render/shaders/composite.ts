@@ -230,12 +230,28 @@ ${COLOR}
 
 // Value noise in 3D, four channels at once: a 32-cube of random values (index.ts) read with the
 // hardware's filtering at smoothed coordinates, so it is as smooth as computed value noise for one
-// texture read instead of eight hashes.
+// texture read instead of eight hashes. Explicit LOD 0 makes it safe inside non-uniform branches.
 vec4 n3(vec3 p){
   vec3 i = floor(p), f = p - i;
-  return texture(tNoise, (i + f * f * (3.0 - 2.0 * f) + 0.5) / 32.0);
+  return textureLod(tNoise, (i + f * f * (3.0 - 2.0 * f) + 0.5) / 32.0, 0.0);
 }
 
+#ifdef INK_TEX
+// Half-res ink path: only ink density (pen.w) is needed, and only on pixels with e > 0.0.
+float penDensityAt(vec2 uv, float t, float d){
+  vec2 ndc = uv * 2.0 - 1.0;
+#ifdef PERSP
+  float z = linZ(d);
+  vec3 p = uEye + (uForward + uRight * ndc.x + uUp * ndc.y) * z + t;
+  float lod = log2(max(uFocal / z, 1e-3));
+#else
+  vec3 p = uEye + uRight * ndc.x + uUp * ndc.y + uForward * (uNear + d * uDepthRange) + t;
+  float lod = log2(max(uCss, 1e-3));
+#endif
+  float o = floor(lod), fr = lod - o, s = exp2(o);
+  return mix(n3(p * s * 0.04 + 41.0).w, n3(p * s * 0.08 + 41.0).w, fr);
+}
+#else
 // The pen at this pixel: x, y the line's wobble (-0.5 to 0.5, CSS pixels), z its weight and w its
 // ink density (0 to 1, slow). The noise is read at the world point under the pixel, so it travels
 // with the drawing. Across an outline the two sides lie far apart, so it is read at the nearest
@@ -245,15 +261,11 @@ vec4 n3(vec3 p){
 vec4 penAt(vec2 uv, float t, out float nearD){
   vec2 r = 2.0 * uPR / uOut;
   float d = texture(tDepth, uv).x;
-#ifndef INK_TEX
-  // (Where the lines came from the half-resolution ink pass only the density is read here, and a
-  // density that differs either side of an outline does not show.)
 #ifdef INK_2TAP
   d = NEARER(d, NEARER(texture(tDepth, uv + r * 0.7071).x, texture(tDepth, uv - r * 0.7071).x));
 #else
   d = NEARER(d, NEARER(texture(tDepth, uv + vec2(r.x, 0.0)).x, texture(tDepth, uv - vec2(r.x, 0.0)).x));
   d = NEARER(d, NEARER(texture(tDepth, uv + vec2(0.0, r.y)).x, texture(tDepth, uv - vec2(0.0, r.y)).x));
-#endif
 #endif
   nearD = d;
   vec2 ndc = uv * 2.0 - 1.0;
@@ -270,21 +282,18 @@ vec4 penAt(vec2 uv, float t, out float nearD){
   // pixels for the wobble (0.21 a pixel) and a few dozen for weight and density (0.04).
   // The finer octave of one zoom is the coarser of the next, offset and all, so there is no seam.
   vec2 slow = mix(n3(p * s * 0.04 + 41.0).zw, n3(p * s * 0.08 + 41.0).zw, fr);
-#ifdef INK_TEX
-  return vec4(0.0, 0.0, slow);          // the lines were found in the ink pass; only the density is left
-#else
   vec2 wob = mix(n3(p * s * 0.21).xy, n3(p * s * 0.42).xy, fr);
   return vec4(wob - 0.5, slow);
-#endif
 }
+#endif
 
 vec3 decN(vec4 s){ vec2 xy = s.xy * 2.0 - 1.0; return vec3(xy, sqrt(max(0.0, 1.0 - dot(xy, xy)))); }
 
+#ifndef INK_TEX
 // px is the pen's half-width for silhouettes; seams and creases, the lines inside a shape, are
 // drawn with a finer one (uInner of it), so a close-up keeps a delicate interior and a firm outline.
 // Seams and creases: the ink id changes or the normal turns between a point and its four neighbours.
-float surfaceEdgeAt(vec2 uv, vec2 px){
-  vec4 s0 = texture(tId, uv);
+float surfaceEdgeAt(vec2 uv, vec2 px, vec4 s0){
   vec3 n0 = decN(s0);
   vec2 ox = vec2(px.x * INNER, 0.0), oy = vec2(0.0, px.y * INNER);
   vec4 sa = texture(tId, uv + ox), sb = texture(tId, uv - ox), sc = texture(tId, uv + oy), sd = texture(tId, uv - oy);
@@ -302,7 +311,7 @@ float surfaceEdgeAt(vec2 uv, vec2 px){
 // zoom, and large across a jump. At the frame's edge the centre is pulled in until both sides exist: a
 // missing side would read as a jump on any sloping surface (the sea running off the top of the
 // picture) and draw a row of scribble.
-float depthEdgeAt(vec2 uv, vec2 px){
+float depthEdgeAt(vec2 uv, vec2 px, vec4 s0){
   ivec2 size = textureSize(tDepth, 0);
   ivec2 o = min(max(ivec2(1), ivec2(px * vec2(size) + 0.5)), (size - 1) / 2);
   ivec2 c = clamp(ivec2(floor(uv * vec2(size))), o, size - 1 - o);
@@ -321,7 +330,6 @@ float depthEdgeAt(vec2 uv, vec2 px){
 #else
   float jump = max(abs(da + db - 2.0 * dm), abs(dc + dd - 2.0 * dm)) * uDepthRange;
 #endif
-  vec4 s0 = texture(tId, uv);
   float drawn = step(0.5 / 255.0, s0.z + s0.w);   // bare paper has ink id 0 and no depth of its own
   return smoothstep(uDepthT, uDepthT * 2.0, jump) * drawn * WEIGHTS.x;
 }
@@ -331,26 +339,31 @@ float depthEdgeAt(vec2 uv, vec2 px){
 // crease a pixel or less wide popped on and off as it crossed pixel centres while the camera moved.
 // Where the picture is not super-sampled, silhouettes (the wider outline) keep two: the other two
 // would read the same depth texels. Where it is (FINE_DEPTH), each tap has depth texels of its own.
+// Center tId is fetched once per sub-sample and shared across surfaceEdgeAt & depthEdgeAt while
+// strictly preserving each variant's aggregation order.
 float edge(vec2 uv, float thick){
   vec2 px = thick * uPR * 0.5 / uOut;
   vec2 q = 0.5 / uOut;
   vec2 t1 = vec2(q.x, 0.5 * q.y), t3 = vec2(-q.x, -0.5 * q.y);
+  vec4 s1 = texture(tId, uv + t1), s3 = texture(tId, uv + t3);
 #ifdef INK_2TAP
-  float surf = 0.5 * (surfaceEdgeAt(uv + t1, px) + surfaceEdgeAt(uv + t3, px));
-  float depth = 0.5 * (depthEdgeAt(uv + t1, px) + depthEdgeAt(uv + t3, px));
+  float surf = 0.5 * (surfaceEdgeAt(uv + t1, px, s1) + surfaceEdgeAt(uv + t3, px, s3));
+  float depth = 0.5 * (depthEdgeAt(uv + t1, px, s1) + depthEdgeAt(uv + t3, px, s3));
   return max(surf, depth);
 #else
   vec2 t2 = vec2(-0.5 * q.x, q.y), t4 = vec2(0.5 * q.x, -q.y);
+  vec4 s2 = texture(tId, uv + t2), s4 = texture(tId, uv + t4);
 #ifdef FINE_DEPTH
-  return 0.25 * (max(surfaceEdgeAt(uv + t1, px), depthEdgeAt(uv + t1, px)) + max(surfaceEdgeAt(uv + t2, px), depthEdgeAt(uv + t2, px))
-               + max(surfaceEdgeAt(uv + t3, px), depthEdgeAt(uv + t3, px)) + max(surfaceEdgeAt(uv + t4, px), depthEdgeAt(uv + t4, px)));
+  return 0.25 * (max(surfaceEdgeAt(uv + t1, px, s1), depthEdgeAt(uv + t1, px, s1)) + max(surfaceEdgeAt(uv + t2, px, s2), depthEdgeAt(uv + t2, px, s2))
+               + max(surfaceEdgeAt(uv + t3, px, s3), depthEdgeAt(uv + t3, px, s3)) + max(surfaceEdgeAt(uv + t4, px, s4), depthEdgeAt(uv + t4, px, s4)));
 #else
-  float surf = 0.25 * (surfaceEdgeAt(uv + t1, px) + surfaceEdgeAt(uv + t2, px) + surfaceEdgeAt(uv + t3, px) + surfaceEdgeAt(uv + t4, px));
-  float depth = 0.5 * (depthEdgeAt(uv + t1, px) + depthEdgeAt(uv + t3, px));
+  float surf = 0.25 * (surfaceEdgeAt(uv + t1, px, s1) + surfaceEdgeAt(uv + t2, px, s2) + surfaceEdgeAt(uv + t3, px, s3) + surfaceEdgeAt(uv + t4, px, s4));
+  float depth = 0.5 * (depthEdgeAt(uv + t1, px, s1) + depthEdgeAt(uv + t3, px, s3));
   return max(surf, depth);
 #endif
 #endif
 }
+#endif
 
 void main(){
   vec2 fc = gl_FragCoord.xy / uPR;     // CSS pixels, so grain and wobble do not depend on the pixel ratio
@@ -358,10 +371,11 @@ void main(){
   float t = uBoil * floor(uTime * 2.0) * 17.31;
   float steady = min(uWobble, 1.0);
 
+#ifndef INK_TEX
   float nearD;
   vec4 pen = penAt(vUv, t, nearD);
   float thick = uThick;
-#if defined(PERSP) && !defined(INK_TEX)
+#ifdef PERSP
   // Line weight by distance, as the orbit camera's is by zoom (index.ts): reuses nearest depth
   // already computed in penAt() instead of re-sampling tDepth 3-5 redundant times.
   {
@@ -382,7 +396,6 @@ void main(){
     gWeights = vec3(uWeights.x, uWeights.y * detail, uWeights.z * detail);
   }
 #endif
-#ifndef INK_TEX
   float weight = mix(1.0, 0.72 + 0.56 * pen.z, steady);
   float e = edge(vUv + pen.xy * uWobble * uPR / uOut, thick * weight);
 #else
@@ -534,25 +547,35 @@ void main(){
   // Seasons: mist. It lies low, thickest at the water and thinning up the hills, in slow banks that
   // drift; it is read at the world point under the pixel, so it stays put when the view turns.
   float mist = 0.0;
+  float centerDepth = 0.0;
+  bool hasCenterDepth = false;
   if (uFog > 0.0) {
-    float dd = texture(tDepth, vUv).x;
+    centerDepth = texture(tDepth, vUv).x;
+    hasCenterDepth = true;
     vec2 ndc = vUv * 2.0 - 1.0;
 #ifdef PERSP
     // (Fly mode: along the pixel's ray. Bare sky has no point under it; the far plane stands in.)
-    vec3 wp = uEye + (uForward + uRight * ndc.x + uUp * ndc.y) * linZ(dd);
+    vec3 wp = uEye + (uForward + uRight * ndc.x + uUp * ndc.y) * linZ(centerDepth);
 #else
-    vec3 wp = uEye + uRight * ndc.x + uUp * ndc.y + uForward * (uNear + dd * uDepthRange);
+    vec3 wp = uEye + uRight * ndc.x + uUp * ndc.y + uForward * (uNear + centerDepth * uDepthRange);
 #endif
     float banks = n2(wp.xz * 0.13 + uTime * vec2(0.025, 0.01)) * 0.65 + n2(wp.xz * 0.41 - uTime * 0.02) * 0.35;
     float low = 1.0 - smoothstep(uFogY + 0.05, uFogY + 2.8, wp.y + (banks - 0.5) * 1.6);
     mist = uFog * mix(low * (0.45 + 0.55 * banks), 0.35, bg) * (1.0 - glow * 0.7);
     g = mix(g, uFogCol, clamp(mist, 0.0, 0.85));
   }
-  float dens = mix(1.0, 0.8 + 0.2 * pen.w, steady);
-  dens *= 1.0 - 0.55 * clamp(mist, 0.0, 1.0);
-  // Seasons: a small light glowing is not swallowed by its own outline.
-  if (uFestive > 0.0) dens *= 1.0 - glow * uFestive * 0.6;
-  g = mix(g, uInk, clamp(e * 1.15, 0.0, 1.0) * dens);
+  if (e > 0.0) {
+#ifdef INK_TEX
+    float penW = steady > 0.0 ? penDensityAt(vUv, t, hasCenterDepth ? centerDepth : texture(tDepth, vUv).x) : 1.0;
+#else
+    float penW = pen.w;
+#endif
+    float dens = mix(1.0, 0.8 + 0.2 * penW, steady);
+    dens *= 1.0 - 0.55 * clamp(mist, 0.0, 1.0);
+    // Seasons: a small light glowing is not swallowed by its own outline.
+    if (uFestive > 0.0) dens *= 1.0 - glow * uFestive * 0.6;
+    g = mix(g, uInk, clamp(e * 1.15, 0.0, 1.0) * dens);
+  }
 
 #ifdef BAKED_PAPER
   // Pre-baked paper grain (baked-textures.ts): R = tooth + diagonal fibres + dark flecks (256px),

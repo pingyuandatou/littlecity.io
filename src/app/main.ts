@@ -37,7 +37,7 @@ import { applyCalendar } from '@/life/season';
 import { createSignals, type TownSignals } from '@/life/signals';
 import { createTownView, type CameraPose } from '@/render/index';
 import { columnTops, fitTops } from '@/render/camera';
-import { createFramePacer, defaultPowerMode, isPowerMode, POWER_KEY, powerProfile, type PowerMode } from '@/render/power';
+import { createFramePacer, createLoopScheduler, defaultPowerMode, isPowerMode, POWER_KEY, powerProfile, type FrameScheduleDecision, type LoopScheduler, type PowerMode } from '@/render/power';
 import { createGovernor, deviceLevel, startLevel, type Governor } from '@/render/quality';
 import { resumeSharedAudio, suspendSharedAudio } from '@/life/sound/context';
 import { createPace } from './pace';
@@ -149,6 +149,11 @@ const fpsOverride = params.has('fps') && Number.isFinite(fpsParam) && fpsParam >
 const phone = isPhone();
 let currentPowerProfile = powerProfile(powerMode, phone);
 const pacer = createFramePacer(currentPowerProfile, fpsOverride);
+let scheduler: LoopScheduler | null = null;
+function wakeLoop(kind: 'active' | 'single' = 'active'): void {
+  if (kind === 'active') pacer.touch(performance.now());
+  scheduler?.wake(kind);
+}
 
 // ── the parts ────────────────────────────────────────────────────────────
 const canvas = document.getElementById('town') as HTMLCanvasElement;
@@ -218,6 +223,7 @@ const game = createGame(tiered(start), {
   changed() {
     ui?.sync();
     autosave.schedule();
+    wakeLoop('active');
   },
 });
 
@@ -293,6 +299,7 @@ function leaveSpecialTown(): void {
 
 function resize(): void {
   view.resize(canvas.clientWidth || window.innerWidth, canvas.clientHeight || window.innerHeight);
+  wakeLoop('active');
 }
 window.addEventListener('resize', resize);
 resize();
@@ -350,31 +357,53 @@ ui = createInterface({
   },
   power: () => powerMode,
   setPower: (next) => setPowerMode(next),
+  wake: (kind) => wakeLoop(kind),
   time: {
     get holding() {
       return signals.holding;
     },
-    hold: (mode) => signals.hold(mode),
+    hold: (mode) => {
+      signals.hold(mode);
+      wakeLoop('active');
+    },
     get phase() {
       return signals.time.phase;
     },
-    glide: (mode) => signals.glideTime(mode),
-    scrub: (phase) => signals.scrubTime(phase),
+    glide: (mode) => {
+      signals.glideTime(mode);
+      wakeLoop('active');
+    },
+    scrub: (phase) => {
+      signals.scrubTime(phase);
+      wakeLoop('active');
+    },
   },
   seasons: {
     get seasonHolding() {
       return signals.seasonHolding;
     },
-    holdSeason: (mode) => signals.holdSeason(mode),
+    holdSeason: (mode) => {
+      signals.holdSeason(mode);
+      wakeLoop('active');
+    },
     get year() {
       return signals.season.year;
     },
-    glideSeason: (mode) => signals.glideSeason(mode),
-    scrubYear: (year) => signals.scrubYear(year),
+    glideSeason: (mode) => {
+      signals.glideSeason(mode);
+      wakeLoop('active');
+    },
+    scrubYear: (year) => {
+      signals.scrubYear(year);
+      wakeLoop('active');
+    },
     get weatherHolding() {
       return signals.weatherHolding;
     },
-    holdWeather: (mode) => signals.holdWeather(mode),
+    holdWeather: (mode) => {
+      signals.holdWeather(mode);
+      wakeLoop('active');
+    },
   },
   renderNow: render,
   homeCamera,
@@ -466,25 +495,25 @@ if (shared && !shared.ok) {
 
 window.addEventListener('pagehide', () => autosave.flush());
 
-// ── focus & activity tracking (adaptive frame pacing) ────────────────────
+// ── focus & activity tracking (four-state foreground scheduler) ──────────
 let focused = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
-if (!focused) pacer.touch(-Infinity);
+if (!focused) pacer.idleNow(performance.now());
 window.addEventListener('focus', () => {
   focused = true;
-  pacer.touch(performance.now());
+  wakeLoop('active');
 });
 window.addEventListener('blur', () => {
   focused = false;
-  pacer.touch(-Infinity);
+  pacer.idleNow(performance.now());
 });
 const touchActivity = (): void => {
-  pacer.touch(performance.now());
+  wakeLoop('active');
 };
 window.addEventListener('pointerdown', touchActivity, { passive: true });
 window.addEventListener(
   'pointermove',
   (e) => {
-    if (e.buttons > 0 || e.pointerType === 'touch') pacer.touch(performance.now());
+    if (e.buttons > 0 || e.pointerType === 'touch') wakeLoop('active');
   },
   { passive: true },
 );
@@ -546,9 +575,9 @@ function setPowerMode(next: PowerMode): void {
   currentPowerProfile = powerProfile(next, phone);
   view.setPower?.(currentPowerProfile);
   pacer.setProfile(currentPowerProfile);
-  pacer.touch(performance.now());
   busyFrames = BUSY_FRAMES;
   setupQuality(false);
+  wakeLoop('active');
 }
 
 setupQuality(true);
@@ -560,39 +589,44 @@ let lastCamTx = NaN;
 let lastCamTy = NaN;
 let lastCamTz = NaN;
 
-// ── the frame loop ───────────────────────────────────────────────────────
-let rafId: number | null = null;
+// ── the frame loop (Active VSync <-> Idle Timer <-> Deep-Sleep <-> Hidden) ─
 let last = performance.now();
+const loopScheduler = createLoopScheduler({
+  now: () => performance.now(),
+  scheduleRaf: (cb) => requestAnimationFrame(cb),
+  cancelRaf: (id) => cancelAnimationFrame(id),
+  scheduleTimer: (cb, ms) => window.setTimeout(cb, ms),
+  cancelTimer: (id) => window.clearTimeout(id),
+  onFrame: frame,
+});
+scheduler = loopScheduler;
 
 function startLoop(): void {
-  if (rafId !== null) return;
   last = performance.now();
   pacer.reset(last);
   if (focused) pacer.touch(last);
-  else pacer.touch(-Infinity);
-  rafId = requestAnimationFrame(frame);
-}
-
-function stopLoop(): void {
-  if (rafId === null) return;
-  cancelAnimationFrame(rafId);
-  rafId = null;
+  else pacer.idleNow(last);
+  loopScheduler.start();
 }
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') {
-    stopLoop();
+    loopScheduler.setHidden(true);
     leaving();
     suspendSharedAudio();
   } else if (document.visibilityState === 'visible') {
+    last = performance.now();
+    pacer.reset(last);
+    if (focused) pacer.touch(last);
+    else pacer.idleNow(last);
     resumeSharedAudio();
-    startLoop();
+    loopScheduler.setHidden(false);
+    loopScheduler.start();
   }
 });
 
-function frame(now: number): void {
-  rafId = null;
-  if (document.visibilityState === 'hidden') return;
+function frame(now: number, forced: boolean): FrameScheduleDecision {
+  if (document.visibilityState === 'hidden') return { state: 'sleep', intervalMs: 0 };
 
   const cam = view.getCamera();
   const camMoved =
@@ -602,19 +636,31 @@ function frame(now: number): void {
     cam.target[0] !== lastCamTx ||
     cam.target[1] !== lastCamTy ||
     cam.target[2] !== lastCamTz;
-  const moving = camMoved || (ui?.fly.active ?? false);
+  const moving = camMoved || (ui?.fly.moving ?? false);
   const active =
     moving ||
     (ui?.growth.active ?? false) ||
+    (ui?.pendingVisual ?? false) ||
     mischief.busy ||
     loaderDue ||
     (view.pending?.() ?? 0) > 0;
 
-  if (!focused && !active) pacer.touch(-Infinity);
+  if (!focused && !active) pacer.idleNow(now);
 
-  if (!pacer.shouldDraw(now, active)) {
-    rafId = requestAnimationFrame(frame);
-    return;
+  const occluded = (ui?.occluded ?? false) && !active && !forced;
+  const wantState = occluded ? 'sleep' : pacer.loopState(now, active);
+  if (wantState === 'sleep' && !forced) {
+    return { state: 'sleep', intervalMs: 0 };
+  }
+
+  if (!forced && !pacer.shouldDraw(now, active)) {
+    return { state: wantState, intervalMs: pacer.targetIntervalMs(now, active) };
+  }
+
+  if (loopScheduler.wokeFromSleep) {
+    // Returning from 0 Hz deep-sleep or hidden tab: reset frame baseline so dt/governor stay clean.
+    last = now;
+    busyFrames = Math.max(busyFrames, 1);
   }
 
   lastCamYaw = cam.yaw;
@@ -703,9 +749,19 @@ function frame(now: number): void {
     const v = statsWatch.update(performance.now());
     if (v) (statsStrip ??= createStatsStrip(ui.el)).show(v);
   }
-  rafId = requestAnimationFrame(frame);
+  const postActive =
+    (ui?.fly.moving ?? false) ||
+    (ui?.growth.active ?? false) ||
+    (ui?.pendingVisual ?? false) ||
+    mischief.busy ||
+    loaderDue ||
+    (view.pending?.() ?? 0) > 0;
+  const postOccluded = (ui?.occluded ?? false) && !postActive;
+  const nextState = postOccluded ? 'sleep' : pacer.loopState(now, postActive);
+  return { state: nextState, intervalMs: nextState === 'sleep' ? 0 : pacer.targetIntervalMs(now, postActive) };
 }
 if (document.visibilityState !== 'hidden') startLoop();
+else loopScheduler.setHidden(true);
 
 declare global {
   interface Window {
@@ -735,4 +791,6 @@ window.__lc = {
   /** Active thermal/power tier (`eco` | `balanced` | `ultra`) and runtime switcher (src/render/power.ts). */
   power: () => powerMode,
   setPower: setPowerMode,
+  /** Current foreground loop state (`active` | `idle` | `sleep` | `hidden`). */
+  loopState: () => loopScheduler.state,
 };

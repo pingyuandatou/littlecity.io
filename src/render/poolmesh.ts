@@ -60,6 +60,8 @@ export class PoolMesh {
       this.overlay.geometry = g;
       for (const v of this.views) v.geometry = g;
       pool.takeDirty();
+    } else if (!pool.isDirty) {
+      changed = false;
     } else {
       const { data, slots } = pool.takeDirty();
       changed = data.length > 0 || slots.length > 0;

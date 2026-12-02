@@ -3,12 +3,15 @@
 import { describe, expect, test } from 'vitest';
 import {
   createFramePacer,
+  createLoopScheduler,
+  createStaticCacheGate,
   defaultPowerMode,
   isPowerMode,
   nextPowerMode,
   POWER_KEY,
   POWER_MODES,
   powerProfile,
+  type FrameScheduleDecision,
 } from './power';
 import { compositeFragment } from './shaders/composite';
 import { shadeFragment } from './shaders/ground';
@@ -40,10 +43,12 @@ describe('power modes & profiles', () => {
       expect(powerProfile('eco', phone)).toEqual({
         mode: 'eco',
         maxPixelRatio: 1.5,
+        interactiveMaxPixelRatio: 1.25,
         allowSuperSample: false,
         activeFps: 30,
         idleFps: 12,
         idleAfterMs: 1500,
+        sleepAfterMs: 30_000,
         preferHalfInk: true,
         fastInk: true,
         fastHalo: true,
@@ -64,10 +69,12 @@ describe('power modes & profiles', () => {
       expect(powerProfile('balanced', phone)).toEqual({
         mode: 'balanced',
         maxPixelRatio: 2,
+        interactiveMaxPixelRatio: 1.5,
         allowSuperSample: false,
         activeFps: 60,
         idleFps: 15,
         idleAfterMs: 1500,
+        sleepAfterMs: 60_000,
         preferHalfInk: false,
         fastInk: true,
         fastHalo: true,
@@ -87,10 +94,12 @@ describe('power modes & profiles', () => {
     expect(powerProfile('ultra', false)).toEqual({
       mode: 'ultra',
       maxPixelRatio: 3,
+      interactiveMaxPixelRatio: 0,
       allowSuperSample: true,
       activeFps: 0,
       idleFps: 0,
       idleAfterMs: 1500,
+      sleepAfterMs: 0,
       preferHalfInk: false,
       fastInk: false,
       fastHalo: false,
@@ -205,12 +214,170 @@ describe('frame pacer', () => {
     expect(p.targetFps(5010, false)).toBe(30); // reset(now) refreshes activity window
     expect(p.shouldDraw(5010, false)).toBe(true);
   });
+  test('loopState transitions cleanly from active to idle to sleep, and ultra never sleeps', () => {
+    const eco = createFramePacer(powerProfile('eco', true));
+    eco.touch(0);
+    expect(eco.loopState(500, false)).toBe('active');
+    expect(eco.loopState(2000, false)).toBe('idle');
+    expect(eco.loopState(30_000, false)).toBe('sleep');
+    expect(eco.loopState(30_000, true)).toBe('active');
+
+    // idleNow drops immediately into idle without prematurely triggering sleep
+    eco.touch(50_000);
+    eco.idleNow(50_000);
+    expect(eco.loopState(50_000, false)).toBe('idle');
+    expect(eco.loopState(78_500, false)).toBe('sleep');
+
+    const ultra = createFramePacer(powerProfile('ultra', false));
+    ultra.touch(0);
+    expect(ultra.loopState(1_000_000, false)).toBe('idle');
+  });
+});
+
+describe('four-state foreground loop scheduler', () => {
+  test('uses timer+single-shot rAF in idle, holds 0 Hz in sleep, and wakes immediately on input', () => {
+    let clock = 0;
+    let nextId = 1;
+    const rafs = new Map<number, (ts: number) => void>();
+    const timers = new Map<number, { at: number; cb: () => void }>();
+    const frames: { now: number; forced: boolean }[] = [];
+    let decision: FrameScheduleDecision = { state: 'active', intervalMs: 1000 / 60 };
+
+    const sched = createLoopScheduler({
+      now: () => clock,
+      scheduleRaf: (cb) => {
+        const id = nextId++;
+        rafs.set(id, cb);
+        return id;
+      },
+      cancelRaf: (id) => {
+        rafs.delete(id);
+      },
+      scheduleTimer: (cb, ms) => {
+        const id = nextId++;
+        timers.set(id, { at: clock + ms, cb });
+        return id;
+      },
+      cancelTimer: (id) => {
+        timers.delete(id);
+      },
+      onFrame: (ts, forced) => {
+        frames.push({ now: ts, forced });
+        return decision;
+      },
+    });
+
+    const fireRaf = (ts: number): void => {
+      clock = ts;
+      const entries = [...rafs.entries()];
+      rafs.clear();
+      for (const [, cb] of entries) cb(ts);
+    };
+    const fireTimers = (ts: number): void => {
+      clock = ts;
+      for (const [id, t] of [...timers.entries()]) {
+        if (t.at <= ts) {
+          timers.delete(id);
+          t.cb();
+        }
+      }
+    };
+
+    // Start in active -> arms immediate forced rAF
+    sched.start();
+    expect(sched.state).toBe('active');
+    expect(rafs.size).toBe(1);
+    expect(timers.size).toBe(0);
+
+    // Transition to idle 15 Hz (66.67ms) -> arms single timer, NO spinning rAF
+    decision = { state: 'idle', intervalMs: 1000 / 15 };
+    fireRaf(100);
+    expect(frames.length).toBe(1);
+    expect(sched.state).toBe('idle');
+    expect(rafs.size).toBe(0);
+    expect(timers.size).toBe(1);
+
+    // Fire timer -> arms single-shot rAF at target deadline
+    fireTimers(162);
+    expect(rafs.size).toBe(1);
+    expect(timers.size).toBe(0);
+
+    // Deliver idle frame, then transition to deep-sleep -> 0 timers, 0 rAFs
+    decision = { state: 'sleep', intervalMs: 0 };
+    fireRaf(167);
+    expect(frames.length).toBe(2);
+    expect(sched.state).toBe('sleep');
+    expect(rafs.size).toBe(0);
+    expect(timers.size).toBe(0);
+
+    // Single-frame hover wake from deep-sleep: immediate forced rAF, marks wokeFromSleep
+    decision = { state: 'sleep', intervalMs: 0 };
+    sched.wake('single');
+    expect(sched.wokeFromSleep).toBe(true);
+    expect(rafs.size).toBe(1);
+    fireRaf(5000);
+    expect(frames.length).toBe(3);
+    expect(frames[2]!.forced).toBe(true);
+    expect(sched.state).toBe('sleep');
+    expect(rafs.size).toBe(0);
+    expect(timers.size).toBe(0);
+
+    // Hidden cancels everything; visible wakes immediately
+    decision = { state: 'idle', intervalMs: 1000 / 12 };
+    sched.wake('active');
+    fireRaf(5016);
+    expect(timers.size).toBe(1);
+    sched.setHidden(true);
+    expect(sched.state).toBe('hidden');
+    expect(timers.size).toBe(0);
+    expect(rafs.size).toBe(0);
+    sched.setHidden(false);
+    expect(sched.state).toBe('active');
+    expect(rafs.size).toBe(1);
+  });
+});
+
+describe('static cache hysteresis gate', () => {
+  test('waits for 2 steady frames before baking, trips cooldown on rapid misses, and recovers when steady', () => {
+    const gate = createStaticCacheGate();
+    // First eligible frame with key A -> bypass (waits for 2nd steady frame)
+    expect(gate.decide('A', false, '')).toBe('bypass');
+    // Second consecutive eligible frame with key A -> bake
+    expect(gate.decide('A', false, '')).toBe('bake');
+    // Subsequent frames with valid cache & same key -> hit
+    expect(gate.decide('A', true, 'A')).toBe('hit');
+    expect(gate.decide('A', true, 'A')).toBe('hit');
+
+    // Rapid dusk key transitions: 3 misses inside 12 frames trips 24-frame cooldown
+    expect(gate.decide('B', true, 'A')).toBe('bypass'); // 1st B
+    expect(gate.decide('B', true, 'A')).toBe('bake');   // miss #2
+    expect(gate.decide('C', true, 'B')).toBe('bypass'); // 1st C
+    expect(gate.decide('C', true, 'B')).toBe('bypass'); // miss #3 -> trips cooldown immediately
+
+    // During cooldown, all frames bypass without baking
+    for (let i = 0; i < 24; i++) {
+      expect(gate.decide('D', false, 'C')).toBe('bypass');
+    }
+    // After cooldown expires: 2 consecutive steady frames re-enable baking
+    expect(gate.decide('D', false, 'C')).toBe('bypass');
+    expect(gate.decide('D', false, 'C')).toBe('bake');
+    expect(gate.decide('D', true, 'D')).toBe('hit');
+  });
 });
 
 describe('shader fast-path defines', () => {
-  test('composite and ground shaders expose INK_2TAP, HALO_FAST, and SHADE_16 guards', () => {
+  test('composite and ground shaders expose INK_2TAP, HALO_FAST, SHADE_16, zero-coverage INK_TEX skip, and shared center tId', () => {
     expect(compositeFragment).toContain('#ifdef INK_2TAP');
     expect(compositeFragment).toContain('#ifdef HALO_FAST');
     expect(shadeFragment).toContain('#ifdef SHADE_16');
+    // P0-3: explicit LOD 0 on 3D pen noise + exact zero-coverage skip under INK_TEX
+    expect(compositeFragment).toContain('textureLod(tNoise');
+    expect(compositeFragment).toContain('float penDensityAt(');
+    expect(compositeFragment).toContain('if (e > 0.0)');
+    // P0-3: shared center tId between surfaceEdgeAt and depthEdgeAt preserving aggregation order
+    expect(compositeFragment).toContain('float surfaceEdgeAt(vec2 uv, vec2 px, vec4 s0)');
+    expect(compositeFragment).toContain('float depthEdgeAt(vec2 uv, vec2 px, vec4 s0)');
+    expect(compositeFragment).toContain('float surf = 0.5 * (surfaceEdgeAt(uv + t1, px, s1) + surfaceEdgeAt(uv + t3, px, s3));');
+    expect(compositeFragment).toContain('float depth = 0.5 * (depthEdgeAt(uv + t1, px, s1) + depthEdgeAt(uv + t3, px, s3));');
   });
 });

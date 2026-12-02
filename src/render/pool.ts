@@ -110,6 +110,11 @@ export class VertexPool {
     this.mark(this.slotDirty, entry.offset, entry.offset + entry.count);
   }
 
+  /** True when any vertex data or slot span is waiting to be uploaded. */
+  get isDirty(): boolean {
+    return this.dirty.length > 0 || this.slotDirty.length > 0;
+  }
+
   /** The spans changed since the last call: [position / normal / color / ink spans, slot spans]. */
   takeDirty(): { data: Span[]; slots: Span[] } {
     const out = { data: this.dirty, slots: this.slotDirty };

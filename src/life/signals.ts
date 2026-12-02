@@ -38,7 +38,14 @@ export interface TimeGlide {
 }
 
 /** The signals driver with the season and weather (src/life/season.ts), their controls, and the eased time. */
-export type TownSignals = SignalsDriver & SeasonControls & TimeGlide & { readonly season: SeasonSignal; readonly weather: WeatherSignal };
+export type TownSignals = SignalsDriver &
+  SeasonControls &
+  TimeGlide & {
+    readonly season: SeasonSignal;
+    readonly weather: WeatherSignal;
+    /** Zero-allocation wind query into a caller-owned Wind object. */
+    windInto(x: number, z: number, out: Wind): Wind;
+  };
 
 const PARTS: readonly DayPart[] = ['day', 'dusk', 'night', 'dawn'];
 /** Half the map's diagonal plus a margin: a front starts and ends this far from the centre. */
@@ -126,16 +133,26 @@ export function windFieldAt(seed: number, seconds: number): WindField {
   return { dirX: Math.cos(angle), dirZ: Math.sin(angle), base, fronts };
 }
 
-/** Wind at a column of a field. */
-export function sampleWind(field: WindField, x: number, z: number): Wind {
+/** Wind at a column of a field, written into `out` without allocating. */
+export function sampleWindInto(field: WindField, x: number, z: number, out: Wind): Wind {
   const along = (x - SIZE_X / 2) * field.dirX + (z - SIZE_Z / 2) * field.dirZ;
   let strength = field.base;
-  for (const f of field.fronts) {
+  const fronts = field.fronts;
+  for (let i = 0; i < fronts.length; i++) {
+    const f = fronts[i]!;
     const d = along - f.position; // > 0: the front has not arrived here yet
     const shape = d > 0 ? Math.exp(-((d / WIND.gustLead) ** 2)) : Math.exp(-((d / WIND.gustTail) ** 2));
     strength += f.peak * shape;
   }
-  return { dirX: field.dirX, dirZ: field.dirZ, strength: Math.min(1.2, strength) };
+  out.dirX = field.dirX;
+  out.dirZ = field.dirZ;
+  out.strength = Math.min(1.2, strength);
+  return out;
+}
+
+/** Wind at a column of a field. */
+export function sampleWind(field: WindField, x: number, z: number): Wind {
+  return sampleWindInto(field, x, z, { dirX: 0, dirZ: 0, strength: 0 });
 }
 
 export function createSignals(seed: number): TownSignals {
@@ -161,6 +178,14 @@ export function createSignals(seed: number): TownSignals {
     },
     get weather() {
       return calendar.weather;
+    },
+    windInto(x, z, out) {
+      field ??= windFieldAt(seed, seconds);
+      sampleWindInto(field, x, z, out);
+      // A windy spell or a storm: the same field, blowing harder (src/life/season.ts).
+      const gust = calendar.weather.gust;
+      if (gust > 0) out.strength = Math.min(1.2, out.strength * (1 + 1.1 * gust) + 0.12 * gust);
+      return out;
     },
     wind(x, z) {
       field ??= windFieldAt(seed, seconds);
