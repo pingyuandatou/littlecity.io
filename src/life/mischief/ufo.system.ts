@@ -704,7 +704,9 @@ function deckOf(c: Sailor): [number, number, number] | null {
   const ship = c.ship;
   if (ship.crew !== c.hand.crew || ship.phase === 'sinking' || ship.phase === 'idle') return null;
   const at = c.hand.crew.placeOf(c.hand.i);
-  if (!at || mapEdge(at[0], at[2]) > -2) return null;
+  // Under way near the edge is off the map soon; a ship moored there (a big port's freighter berth can lie
+  // within a cell or two of it) is not going anywhere: he goes back aboard.
+  if (!at || (ship.phase !== 'moored' && mapEdge(at[0], at[2]) > -2)) return null;
   return [at[0], at[1], at[2]];
 }
 
