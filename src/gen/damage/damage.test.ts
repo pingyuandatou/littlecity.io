@@ -213,3 +213,33 @@ describe('nothing of a ruin hangs in the air', () => {
     expect(heights(t, 'new-timber').filter((y) => y >= t.top - 0.5).length).toBeGreaterThan(0);
   });
 });
+
+describe('a building opened by a blast is walled where it stands', () => {
+  // One column of a tall house blown away from the fifth storey up: the sound column beside it shows its
+  // inside wall from the break up, while it lies wrecked and while it is built back up (it used to cover only
+  // the top storey once mending began, and the window frames on the far walls showed through, hanging in the air).
+  const opened = (ruin: number) => {
+    const b = new TownBuilder(emptyWorld(3), terrain);
+    b.house(20, 20, { floors: 8, w: 2, d: 1 });
+    for (let y = 5; y <= 8; y++) b.edit({ type: 'setRuin', cell: b.cell(21, y, 20), ruin });
+    const shape = resolveShape(b.world, terrain);
+    const s = [...shape.structures.values()].find((x) => x.kind === 'house')!;
+    const mesh = allGenerators().build(s, shape, allParts()).mesh;
+    const id = new MeshBuilder({ ink: s.id }).inkOf('partition');
+    const ys: number[] = [];
+    for (let i = 0; i < mesh.inkId.length; i++) if (mesh.inkId[i] === id) ys.push(mesh.position[i * 3 + 1]!);
+    return ys;
+  };
+  for (const [name, ruin] of [
+    ['wrecked', packRuin({ stage: 3, cause: 'blast' })],
+    ['being cleared', packRuin({ stage: 3, cause: 'blast', mending: true, progress: 1 })],
+    ['walls going up', packRuin({ stage: 3, cause: 'blast', mending: true, progress: 9 })],
+  ] as const) {
+    test(name, () => {
+      const ys = opened(ruin);
+      expect(ys.length).toBeGreaterThan(0);
+      expect(Math.min(...ys)).toBeCloseTo(5 * CELL_H, 1);
+      expect(Math.max(...ys)).toBeGreaterThan(8 * CELL_H);
+    });
+  }
+});

@@ -505,7 +505,9 @@ function buildingDamage(intact: MeshData, prof: Profile, rubble = true): MeshDat
       const [dx, dz] = DIR4[d]!;
       const b = prof.columns.get(prof.colKey(a.x + dx, a.z + dz));
       if (!b) continue;
-      const floorY = a.stage === 3 && !a.mending ? a.wreckBase : Math.max(a.base, a.top - CELL_H);
+      // From where the column was destroyed, while it lies wrecked and while it is built back up (the new
+      // walls rise in front of it): a sound neighbour is never left open to be seen into.
+      const floorY = a.stage === 3 ? a.wreckBase : Math.max(a.base, a.top - CELL_H);
       const pts: [number, number, number][] = [];
       const steps = Math.round(1 / T);
       for (let i = 0; i <= steps; i++) {
@@ -519,11 +521,24 @@ function buildingDamage(intact: MeshData, prof: Profile, rubble = true): MeshDat
         if (pl) top = Math.min(top, pl.h + pl.gx * (inB[0] - pl.cx) + pl.gz * (inB[1] - pl.cz));
         pts.push([bx, Math.max(floorY, top), bz]);
       }
-      const color = insideOf(a);
+      // The inside of this very building, opened up: its own wall colour in shadow (a burnt one stays
+      // charred), with the floor of each storey showing across it, not a bare board of one grey.
+      const color = a.cause === 'fire' && !a.mending ? insideOf(a) : mix3(wallColor, insideOf(a), 0.55);
+      const floorLine = mix3(color, C.charDeep, 0.45);
       for (let i = 0; i + 1 < pts.length; i++) {
         const p = pts[i]!, q = pts[i + 1]!;
         if (p[1] - floorY < 0.02 && q[1] - floorY < 0.02) continue;
+        // Storey floors: a band at each floor level under the lower of the two tops, set a hair off the wall.
+        const lid = Math.min(p[1], q[1]) - 0.05;
+        const off = 0.006;
         const n = [-dx, 0, -dz];
+        for (let y = a.base + CELL_H * Math.ceil((floorY + 0.08 - a.base) / CELL_H); y < lid; y += CELL_H) {
+          const at = (v: readonly number[], yy: number): Vert => vert([v[0]! - dx * off, yy, v[2]! - dz * off], n, floorLine);
+          const ring = [at(p, y - 0.025), at(q, y - 0.025), at(q, y + 0.025), at(p, y + 0.025)];
+          const ux = q[0] - p[0], uz = q[2] - p[2];
+          if (-uz * -dx + ux * -dz > 0) soup.add({ v: ring, pattern: PATTERN.none, ink: partitionInk });
+          else soup.add({ v: [ring[1]!, ring[0]!, ring[3]!, ring[2]!], pattern: PATTERN.none, ink: partitionInk });
+        }
         const lo1 = vert([p[0], floorY, p[2]], n, color), lo2 = vert([q[0], floorY, q[2]], n, color);
         const hi1 = vert(p, n, color), hi2 = vert(q, n, color);
         // Wind so it faces back into a (normal -d).
