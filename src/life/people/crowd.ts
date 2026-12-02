@@ -1332,8 +1332,9 @@ export function createCrowd(opts: CrowdOptions = {}): Crowd {
       const nose = bikes.mounted(p) ? BIKE_NOSE : 0;
       for (const q of people) {
         if (q === p || !q.visible || q.mode !== 'walk') continue;
-        // A raiding band is a mob: they jostle through one another (src/life/raid), never queue.
-        if (p.raider && q.raider) continue;
+        // A raiding band is a mob: they jostle through one another and through the town (src/life/raid), never
+        // queue (a townsman going their way and a knot of raiders behind him each waited for the other).
+        if (p.raider) continue;
         const dx = q.x - p.x, dz = q.z - p.z;
         const near = 0.6 + nose * 2;
         if (dx > near || dx < -near || dz > near || dz < -near || Math.abs(q.y - p.y) > 0.3) continue;
@@ -1381,7 +1382,7 @@ export function createCrowd(opts: CrowdOptions = {}): Crowd {
         const rx = -fz, rz = fx;
         let nearest = Infinity, target = 0, blocked = false;
         for (const q of people) {
-          if (q === p || !q.visible || q.mode === 'gone' || q.mode === 'hop' || q.mode === 'thrown' || (p.raider && q.raider)) continue;
+          if (q === p || !q.visible || q.mode === 'gone' || q.mode === 'hop' || q.mode === 'thrown' || p.raider) continue;
           if (q.mode === 'walk' && q.walk![q.at]!.kind !== 'move') continue;
           const dx = q.x - p.x, dz = q.z - p.z;
           if (dx > 1.4 || dx < -1.4 || dz > 1.4 || dz < -1.4 || Math.abs(q.y - p.y) > 0.3) continue;
@@ -1431,8 +1432,9 @@ export function createCrowd(opts: CrowdOptions = {}): Crowd {
         if (reach > 0) {
           for (const q of people) {
             if (q === p || !q.visible || q.mode === 'gone' || q.mode === 'hop' || q.mode === 'thrown' || q.mode === 'home' || q.mode === 'visit') continue;
-            // A raiding band jostles through itself here too (else a band landing on a narrow strip packs solid).
-            if (p.raider && q.raider) continue;
+            // A raiding band jostles through itself and the town here too (else a band landing on a narrow strip
+            // packs solid, or knots with a townsman it is following).
+            if (p.raider) continue;
             if (q.mode === 'walk' && q.walk![q.at]!.kind !== 'move') continue;
             const dx = q.x - p.x, dz = q.z - p.z;
             if (dx > 0.5 + nose || dx < -0.5 - nose || dz > 0.5 + nose || dz < -0.5 - nose || Math.abs(q.y - p.y) > 0.3) continue;
