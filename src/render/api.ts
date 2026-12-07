@@ -190,7 +190,11 @@ export interface TownView {
   /** Changes to a level (an index into quality().levels). */
   setQuality?(level: number): void;
   /** Updates the thermal & power profile at runtime without recreating the WebGL context. */
-  setPower?(profile: PowerProfile): void;
+  setPower?(profile: PowerProfile, opts?: { skipApply?: boolean }): void;
+  /** True while camera damping (`shown` vs `goal`) is still easing toward its target. */
+  isCameraMoving(): boolean;
+  /** True while interactive resolution downscaling is active during sustained camera motion. */
+  isInteractiveDown(): boolean;
 
   /** Match the canvas's CSS size. Call on window resize. */
   resize(width: number, height: number): void;

@@ -52,7 +52,7 @@ import {
   zoomPose,
   type CameraFrame,
 } from './camera';
-import { createBakedTextures } from './baked-textures';
+import { createBakedTextures, type BakedTextures } from './baked-textures';
 import { gradeAt } from './grade';
 import { createStaticCacheGate, powerProfile, type PowerProfile } from './power';
 import { qualityLevels, type Quality } from './quality';
@@ -62,7 +62,7 @@ import { hazy, splitStaticMesh } from './pool';
 import { PoolMesh } from './poolmesh';
 import { createPrecip } from './precip';
 import { registriesFor, type Registries } from './registries';
-import { compositeFragment, haloDownsampleFragment, paperFragment, screenVertex, skyFragment, staticCopyFragment } from './shaders/composite';
+import { compositeFragment, haloDownsampleFragment, paperFragment, screenVertex, skyFragment, staticCopyFragment, staticCopyPackedFragment } from './shaders/composite';
 import { packOutputs, unpackFragment, usesDirect3D, type Properties } from './packed';
 import { GROUND_MAP, heightFragment, heightVertex, shadeFragment } from './shaders/ground';
 import { surfaceFragment, surfaceVertex } from './shaders/surface';
@@ -192,6 +192,7 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
         });
   let levels: Quality[] = buildLevels(power);
   let level = 0;
+  let qualityDirty = false;
   let basePixelRatio = levels[0]!.pixelRatio;
   let pixelRatio = basePixelRatio;
   let superSample = levels[0]!.superSample;
@@ -200,7 +201,11 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
   let motionStartedAt = -Infinity;
   let motionStoppedAt = -Infinity;
   let lastEyeKey = '';
-  renderer.setPixelRatio(pixelRatio);
+  const eyePoseKey = (p: EyePose | null): string =>
+    p
+      ? `${p.eye[0].toFixed(3)},${p.eye[1].toFixed(3)},${p.eye[2].toFixed(3)},${p.yaw.toFixed(2)},${p.pitch.toFixed(2)},${p.fov.toFixed(2)}`
+      : '';
+  renderer.setPixelRatio(basePixelRatio);
   renderer.autoClear = false;
   renderer.setClearColor(0x000000, 0);
   renderer.info.autoReset = false;
@@ -278,8 +283,20 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
     compositeUniforms.tInk.value = inkRT.texture;
     return inkRT;
   };
+  const setSubViewport = (rt: THREE.WebGLRenderTarget, subW: number, subH: number): void => {
+    const scaled = subW < rt.width || subH < rt.height;
+    rt.viewport.set(0, 0, subW, subH);
+    rt.scissor.set(0, 0, subW, subH);
+    rt.scissorTest = scaled;
+  };
   /** 1/4-resolution night halo buffer (HALO_TEX): lazily allocated on first night frame. */
   let haloRT: THREE.WebGLRenderTarget | null = null;
+  const disposeHaloRT = (): void => {
+    if (!haloRT) return;
+    haloRT.dispose();
+    haloRT = null;
+    compositeUniforms.tHalo.value = null;
+  };
   const haloTarget = (): THREE.WebGLRenderTarget => {
     const hw = Math.max(1, town.out.width >> 2);
     const hh = Math.max(1, town.out.height >> 2);
@@ -301,24 +318,61 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
     return haloRT;
   };
   /** Cached static G-buffer (paper + immobile chunk geometry), lazily created when eligible. */
-  let staticTown: TownTarget | null = null;
+  let staticTown: THREE.WebGLRenderTarget | null = null;
   let staticCacheValid = false;
   let lastStaticKey = '';
   let staticCacheHits = 0;
   let staticCacheMisses = 0;
   let staticCacheBypasses = 0;
   const staticCacheGate = createStaticCacheGate();
-  const staticTownTarget = (): TownTarget => {
+  const disposeStaticTown = (): void => {
+    if (!staticTown) return;
+    staticTown.depthTexture?.dispose();
+    staticTown.dispose();
+    staticTown = null;
+    staticCopyUniforms.tPacked.value = null;
+    staticCopyUniforms.tColor.value = null;
+    staticCopyUniforms.tId.value = null;
+    staticCopyUniforms.tDepth.value = null;
+    staticCacheValid = false;
+  };
+  const staticTownTarget = (): THREE.WebGLRenderTarget => {
     const sw = town.out.width;
     const sh = town.out.height;
     if (!staticTown) {
-      staticTown = townTarget(sw, sh, THREE.UnsignedIntType);
-      staticCopyUniforms.tColor.value = staticTown.out.textures[0]!;
-      staticCopyUniforms.tId.value = staticTown.out.textures[1]!;
-      staticCopyUniforms.tDepth.value = staticTown.depth;
-    } else if (staticTown.out.width !== sw || staticTown.out.height !== sh) {
-      staticTown.out.setSize(sw, sh);
-      if (staticTown.draw !== staticTown.out) staticTown.draw.setSize(sw, sh);
+      staticTown = packed
+        ? new THREE.WebGLRenderTarget(sw, sh, {
+            type: THREE.UnsignedShortType,
+            format: THREE.RGBAIntegerFormat,
+            internalFormat: 'RGBA16UI',
+            minFilter: THREE.NearestFilter,
+            magFilter: THREE.NearestFilter,
+            generateMipmaps: false,
+            depthBuffer: true,
+            stencilBuffer: false,
+            colorSpace: THREE.NoColorSpace,
+          })
+        : new THREE.WebGLRenderTarget(sw, sh, {
+            count: 2,
+            type: THREE.UnsignedByteType,
+            format: THREE.RGBAFormat,
+            minFilter: THREE.NearestFilter,
+            magFilter: THREE.NearestFilter,
+            generateMipmaps: false,
+            depthBuffer: true,
+            stencilBuffer: false,
+            colorSpace: THREE.NoColorSpace,
+          });
+      staticTown.depthTexture = new THREE.DepthTexture(sw, sh, THREE.UnsignedIntType);
+      if (packed) {
+        staticCopyUniforms.tPacked.value = staticTown.texture;
+      } else {
+        staticCopyUniforms.tColor.value = staticTown.textures[0]!;
+        staticCopyUniforms.tId.value = staticTown.textures[1]!;
+      }
+      staticCopyUniforms.tDepth.value = staticTown.depthTexture;
+    } else if (staticTown.width !== sw || staticTown.height !== sh) {
+      staticTown.setSize(sw, sh);
     }
     return staticTown;
   };
@@ -359,8 +413,8 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
   noiseTex.wrapS = noiseTex.wrapT = noiseTex.wrapR = THREE.RepeatWrapping;
   noiseTex.unpackAlignment = 1;
   noiseTex.needsUpdate = true;
-  // Pre-baked 2D tileable textures for Phase 1 NPR shaders (paper grain, 2D noise, TAM hatching, Voronoi cobbles).
-  const baked = createBakedTextures();
+  // Pre-baked 2D tileable textures for Phase 1 NPR shaders: lazily allocated on first bakedShaders profile.
+  let baked: BakedTextures | null = null;
 
   // ── materials ────────────────────────────────────────────────────────────
   const v3 = (): { value: THREE.Vector3 } => ({ value: new THREE.Vector3() });
@@ -430,10 +484,10 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
     uTwig: v3(),
     uBlossomA: v3(),
     uBlossomB: v3(),
-    // baked NPR textures (BAKED_SURFACE)
-    tNoise2D: { value: baked.noise2D as THREE.Texture },
-    tHatchTAM: { value: baked.hatchTAM as THREE.Texture },
-    tCobble: { value: baked.cobble as THREE.Texture },
+    // baked NPR textures (BAKED_SURFACE, lazily populated when bakedShaders is enabled)
+    tNoise2D: { value: null as THREE.Texture | null },
+    tHatchTAM: { value: null as THREE.Texture | null },
+    tCobble: { value: null as THREE.Texture | null },
     // fly mode only (the PERSP variants)
     uFocal: { value: 1 },
     uClip: { value: new THREE.Vector2(0.01, 100) },
@@ -561,10 +615,16 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
     tDepth: { value: town.depth as THREE.Texture },
     tNoise: { value: noiseTex as THREE.Texture },
     tInk: { value: null as THREE.Texture | null },
-    tPaper: { value: baked.paper as THREE.Texture },
+    tPaper: { value: null as THREE.Texture | null },
     tHalo: { value: null as THREE.Texture | null },
     uOut: { value: new THREE.Vector2(1, 1) },
     uPR: { value: 1 },
+    uUvScale: { value: new THREE.Vector2(1, 1) },
+    uUvMax: { value: new THREE.Vector2(1, 1) },
+    uInkUvScale: { value: new THREE.Vector2(1, 1) },
+    uInkUvMax: { value: new THREE.Vector2(1, 1) },
+    uHaloUvScale: { value: new THREE.Vector2(1, 1) },
+    uHaloUvMax: { value: new THREE.Vector2(1, 1) },
     uOrigin: { value: new THREE.Vector2() },
     uTime: { value: 0 },
     uEye: v3(),
@@ -605,6 +665,17 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
     uMoon: { value: new THREE.Vector3(0.45, 0.42, -0.79).normalize() },
     uFlat: { value: 0 },
   };
+  const ensureBakedTextures = (): BakedTextures => {
+    if (!baked) {
+      baked = createBakedTextures(renderer.capabilities.getMaxAnisotropy());
+      surfaceUniforms.tNoise2D.value = baked.noise2D;
+      surfaceUniforms.tHatchTAM.value = baked.hatchTAM;
+      surfaceUniforms.tCobble.value = baked.cobble;
+      compositeUniforms.tPaper.value = baked.paper;
+    }
+    return baked;
+  };
+  if (power.bakedShaders) ensureBakedTextures();
   const post = (defines: Record<string, number>): THREE.RawShaderMaterial =>
     new THREE.RawShaderMaterial({
       glslVersion: THREE.GLSL3,
@@ -627,6 +698,8 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
   const haloUniforms = {
     tColor: compositeUniforms.tColor,
     uInvSize: { value: new THREE.Vector2(1, 1) },
+    uUvScale: compositeUniforms.uUvScale,
+    uUvMax: compositeUniforms.uUvMax,
     uFestive: compositeUniforms.uFestive,
     uLampWarm: compositeUniforms.uLampWarm,
   };
@@ -642,13 +715,16 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
   const staticCopyUniforms = {
     tColor: { value: null as THREE.Texture | null },
     tId: { value: null as THREE.Texture | null },
+    tPacked: { value: null as THREE.Texture | null },
     tDepth: { value: null as THREE.Texture | null },
   };
   const staticCopyMaterial = new THREE.RawShaderMaterial({
     glslVersion: THREE.GLSL3,
     vertexShader: screenVertex,
-    fragmentShader: staticCopyFragment,
-    uniforms: staticCopyUniforms,
+    fragmentShader: packed ? staticCopyPackedFragment : staticCopyFragment,
+    uniforms: packed
+      ? { tPacked: staticCopyUniforms.tPacked, tDepth: staticCopyUniforms.tDepth }
+      : { tColor: staticCopyUniforms.tColor, tId: staticCopyUniforms.tId, tDepth: staticCopyUniforms.tDepth },
     blending: THREE.NoBlending,
     depthTest: true,
     depthFunc: THREE.AlwaysDepth,
@@ -678,7 +754,14 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
   );
 
   let ghostRT: THREE.WebGLRenderTarget | null = null;
-  const ghostUniforms = { ...compositeUniforms, tColor: { value: null as THREE.Texture | null }, tId: { value: null as THREE.Texture | null }, tDepth: { value: null as THREE.Texture | null } };
+  const ghostUniforms = {
+    ...compositeUniforms,
+    tColor: { value: null as THREE.Texture | null },
+    tId: { value: null as THREE.Texture | null },
+    tDepth: { value: null as THREE.Texture | null },
+    uUvScale: { value: new THREE.Vector2(1, 1) },
+    uUvMax: { value: new THREE.Vector2(1, 1) },
+  };
   const ghostComposite = new THREE.RawShaderMaterial({
     glslVersion: THREE.GLSL3,
     defines: { GHOST: 1 },
@@ -697,7 +780,7 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
   });
   /** Made the first time a ghost is shown (hover is a desktop thing; phones never pay for it). */
   const ghostTarget = (): THREE.WebGLRenderTarget => {
-    const w = Math.max(1, Math.round(width * pixelRatio)), h = Math.max(1, Math.round(height * pixelRatio));
+    const w = Math.max(1, Math.round(width * basePixelRatio)), h = Math.max(1, Math.round(height * basePixelRatio));
     if (!ghostRT) {
       ghostRT = new THREE.WebGLRenderTarget(w, h, { count: 2, type: THREE.UnsignedByteType, format: THREE.RGBAFormat, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, generateMipmaps: false, depthBuffer: true, stencilBuffer: false, colorSpace: THREE.NoColorSpace });
       ghostRT.depthTexture = new THREE.DepthTexture(w, h, THREE.UnsignedIntType);
@@ -994,16 +1077,23 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
   };
 
   const resizeTargets = (): void => {
-    const w = Math.max(1, Math.round(width * pixelRatio));
-    const h = Math.max(1, Math.round(height * pixelRatio));
+    const w = Math.max(1, Math.round(width * basePixelRatio));
+    const h = Math.max(1, Math.round(height * basePixelRatio));
     // (1.5 times is not a whole number of pixels on every size.)
     const sw = Math.max(1, Math.round(w * superSample)), sh = Math.max(1, Math.round(h * superSample));
-    for (const t of [town, ...(eye ? [eye] : []), ...(staticTown ? [staticTown] : [])]) {
+    for (const t of [town, ...(eye ? [eye] : [])]) {
       t.out.setSize(sw, sh);
       if (t.draw !== t.out) t.draw.setSize(sw, sh);
     }
+    if (staticTown) {
+      if (power.staticCache) staticTown.setSize(sw, sh);
+      else disposeStaticTown();
+    }
     if (halfInk) inkTarget().setSize(Math.max(1, w >> 1), Math.max(1, h >> 1));
-    if (haloRT) haloRT.setSize(Math.max(1, sw >> 2), Math.max(1, sh >> 2));
+    if (haloRT) {
+      if (power.haloDownsample) haloRT.setSize(Math.max(1, sw >> 2), Math.max(1, sh >> 2));
+      else disposeHaloRT();
+    }
     staticCacheValid = false;
   };
   const sameDefines = (a: Record<string, unknown> | undefined, b: Record<string, unknown>): boolean => {
@@ -1014,6 +1104,7 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
     return true;
   };
   const syncPowerShaders = (): void => {
+    if (power.bakedShaders) ensureBakedTextures();
     const perspExtra = { PERSP: 1, ...(revz ? { REVZ: 1 } : {}) };
     const updateMat = (mat: THREE.RawShaderMaterial, next: Record<string, number>, twin?: THREE.RawShaderMaterial | null, twinExtra: Record<string, number> = {}): boolean => {
       if (sameDefines(mat.defines, next)) return false;
@@ -1055,23 +1146,17 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
     pixelRatio = effectivePixelRatio();
     superSample = q.superSample;
     halfInk = q.halfInk;
-    renderer.setPixelRatio(pixelRatio);
+    renderer.setPixelRatio(basePixelRatio);
     renderer.setSize(width, height, false);
     resizeTargets();
     syncPowerShaders();
   };
   const syncInteractivePixelRatio = (movingNow: boolean, nowMs: number): void => {
     if (fixedQuality || power.interactiveMaxPixelRatio <= 0 || basePixelRatio <= power.interactiveMaxPixelRatio) {
-      if (interactiveDown) {
-        interactiveDown = false;
-        const nextPR = effectivePixelRatio();
-        if (nextPR !== pixelRatio) {
-          pixelRatio = nextPR;
-          renderer.setPixelRatio(pixelRatio);
-          renderer.setSize(width, height, false);
-          resizeTargets();
-        }
-      }
+      interactiveDown = false;
+      motionStartedAt = -Infinity;
+      motionStoppedAt = -Infinity;
+      pixelRatio = basePixelRatio;
       return;
     }
     if (movingNow) {
@@ -1090,13 +1175,7 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
         }
       }
     }
-    const nextPR = effectivePixelRatio();
-    if (nextPR !== pixelRatio) {
-      pixelRatio = nextPR;
-      renderer.setPixelRatio(pixelRatio);
-      renderer.setSize(width, height, false);
-      resizeTargets();
-    }
+    pixelRatio = effectivePixelRatio();
   };
 
   // ── building geometry ────────────────────────────────────────────────────
@@ -1607,7 +1686,7 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
     if (starting) for (const m of materials) starting.add(m);
   };
   compile(surfaceMaterial, moverMaterial, overlayMaterial, shadeMaterial, heightMaterial, paperMaterial, ...(unpackMaterial ? [unpackMaterial] : []));
-  queueMicrotask(() => compile(compositeMaterial, ...(halfInk ? [inkMaterial] : [])));
+  queueMicrotask(() => compile(compositeMaterial, ...(halfInk ? [inkMaterial] : []), ...(power.staticCache ? [staticCopyMaterial] : [])));
   /** Packed only: whether the first frame's shaders are built, asked without waiting for them. */
   const shadersReady = (): boolean => {
     if (!starting) return true;
@@ -1829,25 +1908,42 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
     },
     setQuality(next) {
       const to = Math.max(0, Math.min(levels.length - 1, Math.round(next)));
-      if (to === level) return;
+      if (to === level && !qualityDirty) return;
+      qualityDirty = false;
       level = to;
       staticCacheValid = false;
       staticCacheGate.reset();
       applyQuality(levels[to]!);
       syncGroundSize();
     },
-    setPower(next) {
+    setPower(next, opts) {
       power = next;
       slots.setGroundTolerance(power.mode === 'ultra' ? 0 : 0.24);
+      if (!power.staticCache) disposeStaticTown();
+      if (!power.haloDownsample) disposeHaloRT();
       if (!fixedQuality) levels = buildLevels(power);
       level = 0;
       interactiveDown = false;
       motionStartedAt = -Infinity;
       motionStoppedAt = -Infinity;
+      pixelRatio = levels[0]!.pixelRatio;
       staticCacheValid = false;
       staticCacheGate.reset();
-      applyQuality(levels[0]!);
-      syncGroundSize();
+      if (opts?.skipApply) {
+        qualityDirty = true;
+        syncPowerShaders();
+        syncGroundSize();
+      } else {
+        qualityDirty = false;
+        applyQuality(levels[0]!);
+        syncGroundSize();
+      }
+    },
+    isCameraMoving() {
+      return !samePose(shown, goal) || (eyePose !== null && eyePoseKey(eyePose) !== lastEyeKey);
+    },
+    isInteractiveDown() {
+      return interactiveDown;
     },
     getEyeCamera() {
       return eyePose ? { ...eyePose, eye: [eyePose.eye[0], eyePose.eye[1], eyePose.eye[2]] } : null;
@@ -1862,6 +1958,11 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
     render(signals: Signals) {
       // Packed: nothing is drawn, and nothing waited for, until the first frame's shaders are built.
       if (!shadersReady()) return;
+      if (qualityDirty) {
+        qualityDirty = false;
+        applyQuality(levels[level]!);
+        syncGroundSize();
+      }
       // A style value changed (the tuning panel, the gallery's sliders): redraw the town with it,
       // whether or not anyone calls setTown again.
       if (shape && styleVersion() !== seenStyle) {
@@ -1907,9 +2008,7 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
         shown = easePose(shown, goal, dt);
         applyCamera();
       }
-      const eyeKey = eyePose
-        ? `${eyePose.eye[0].toFixed(3)},${eyePose.eye[1].toFixed(3)},${eyePose.eye[2].toFixed(3)},${eyePose.yaw.toFixed(2)},${eyePose.pitch.toFixed(2)},${eyePose.fov.toFixed(2)}`
-        : '';
+      const eyeKey = eyePoseKey(eyePose);
       const eyeMoving = eyeKey !== lastEyeKey;
       lastEyeKey = eyeKey;
       const frameNow = performance.now();
@@ -1923,6 +2022,16 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
       const sf = seasonFrame(seasonOf(signals), weatherOf(signals));
       const grade = seasonGrade(gradeAt(signals.time), sf);
       wear(lens ? 'fly' : 'orbit');
+      const target = lens ? eyeTarget() : town;
+      const canvasW = Math.max(1, Math.round(width * basePixelRatio));
+      const canvasH = Math.max(1, Math.round(height * basePixelRatio));
+      const renderScale = basePixelRatio > 0 ? Math.min(1, pixelRatio / basePixelRatio) : 1;
+      const fullW = target.out.width;
+      const fullH = target.out.height;
+      const subW = renderScale < 1 ? Math.max(1, Math.min(fullW, Math.round(fullW * renderScale))) : fullW;
+      const subH = renderScale < 1 ? Math.max(1, Math.min(fullH, Math.round(fullH * renderScale))) : fullH;
+      const uvScaleX = subW / fullW;
+      const uvScaleY = subH / fullH;
       const css = pixelsPerUnit(shown, height);
       const targetPR = pixelRatio * superSample;
       const su = surfaceUniforms;
@@ -1938,7 +2047,7 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
       su.uHatch.value = LOOK.hatch;
       su.uHatchSpacing.value = LOOK.hatchSpacing;
       su.uGlow.value = grade.glow;
-      su.uCanvas.value.set(Math.round(width * pixelRatio), Math.round(height * pixelRatio));
+      su.uCanvas.value.set(canvasW / uvScaleX, canvasH / uvScaleY);
       su.uTint.value.set(...grade.tint);
       su.uLift.value.set(...grade.lift);
 
@@ -1979,8 +2088,10 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
       const beyond = Math.min(1, Math.max(0.3, css / Math.max(1, LOOK.inkFarPx)));
       const detail = (LOOK.inkDetailFar + (1 - LOOK.inkDetailFar) * closeness) * beyond;
       const cu = compositeUniforms;
-      cu.uOut.value.set(Math.round(width * pixelRatio), Math.round(height * pixelRatio));
-      cu.uPR.value = pixelRatio;
+      cu.uOut.value.set(canvasW, canvasH);
+      cu.uPR.value = basePixelRatio;
+      cu.uUvScale.value.set(uvScaleX, uvScaleY);
+      cu.uUvMax.value.set((subW - 0.5) / fullW, (subH - 0.5) / fullH);
       const origin = project(frame, [0, 0, 0], width, height);
       cu.uOrigin.value.set(origin[0], height - origin[1]);
       cu.uTime.value = seconds;
@@ -2062,9 +2173,16 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
         cu.uNear.value = CAMERA_NEAR;
         cu.uDepthRange.value = CAMERA_FAR - CAMERA_NEAR;
       }
-      if (halfInk && inkRT) {
-        inkUniforms.uOut.value.set(inkRT.width, inkRT.height);
+      let inkSubW = 0;
+      let inkSubH = 0;
+      if (halfInk) {
+        const irt = inkTarget();
+        inkSubW = renderScale < 1 ? Math.max(1, Math.min(irt.width, Math.round(irt.width * renderScale))) : irt.width;
+        inkSubH = renderScale < 1 ? Math.max(1, Math.min(irt.height, Math.round(irt.height * renderScale))) : irt.height;
+        inkUniforms.uOut.value.set(inkSubW, inkSubH);
         inkUniforms.uPR.value = pixelRatio / 2;
+        cu.uInkUvScale.value.set(inkSubW / irt.width, inkSubH / irt.height);
+        cu.uInkUvMax.value.set((inkSubW - 0.5) / irt.width, (inkSubH - 0.5) / irt.height);
       }
 
       drawSeen();
@@ -2084,14 +2202,20 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
           const webglTex = props?.get(slotTex)?.__webglTexture;
           const gl = renderer.getContext() as WebGL2RenderingContext;
           if (webglTex && typeof gl.texSubImage2D === 'function') {
-            const prevTex = gl.getParameter(gl.TEXTURE_BINDING_2D) as WebGLTexture | null;
-            const prevFlip = gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL) as boolean;
-            const prevPremult = gl.getParameter(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL) as boolean;
-            const prevAlign = gl.getParameter(gl.UNPACK_ALIGNMENT) as number;
-            gl.bindTexture(gl.TEXTURE_2D, webglTex);
-            if (prevFlip) gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
-            if (prevPremult) gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
-            if (prevAlign !== 4) gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+            type StateExt = typeof renderer.state & {
+              pixelStorei?: (pname: number, param: number | boolean) => void;
+            };
+            const state = renderer.state as StateExt;
+            state.bindTexture(gl.TEXTURE_2D, webglTex);
+            if (typeof state.pixelStorei === 'function') {
+              state.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+              state.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+              state.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+            } else {
+              gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+              gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+              gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+            }
             const rowFloats = SLOT_WIDTH * 4;
             for (let i = 0; i < spans.length; i++) {
               const [startRow, rowCount] = spans[i]!;
@@ -2099,10 +2223,6 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
               gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, startRow, SLOT_WIDTH, rowCount, gl.RGBA, gl.FLOAT, slice);
               slotUploadBytes += slice.byteLength;
             }
-            if (prevFlip) gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1);
-            if (prevPremult) gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
-            if (prevAlign !== 4) gl.pixelStorei(gl.UNPACK_ALIGNMENT, prevAlign);
-            gl.bindTexture(gl.TEXTURE_2D, prevTex);
           } else {
             slotTex.needsUpdate = true;
             slotUploadBytes += slots.data.byteLength;
@@ -2175,11 +2295,12 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
       const eyeCamera = lens ? perspCamera : camera;
       const depthBuffer = renderer.state.buffers.depth;
       const reversed = lens !== null && revz;
-      const target = lens ? eyeTarget() : town;
+      const rainRipplesActive = sf.on && sf.wet[1] > 0;
       const canStaticCache =
         power.staticCache &&
-        !packed &&
         !lens &&
+        !interactiveDown &&
+        !rainRipplesActive &&
         pending.size === 0 &&
         !liftedMovedThisFrame &&
         !rebuilt &&
@@ -2210,7 +2331,8 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
             paperMesh.visible = true;
             for (const p of dynPools) p.mesh.visible = false;
             for (const c of moverCaps) c.visible = false;
-            renderer.setRenderTarget(st.draw);
+            setSubViewport(st, fullW, fullH);
+            renderer.setRenderTarget(st);
             renderer.clear(true, true, false);
             renderer.render(scene, camera);
             dynPools.forEach((p, i) => (p.mesh.visible = dynVis[i]!));
@@ -2221,7 +2343,8 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
           } else {
             staticCacheHits++;
           }
-          // Restore cached static MRT + depth into town.draw, then draw only animated/dynamic pools on top.
+          // Restore cached static target (MRT or packed RGBA16UI) + depth into town.draw, then draw animated/dynamic pools.
+          setSubViewport(town.draw, fullW, fullH);
           renderer.setRenderTarget(town.draw);
           renderer.render(staticCopyScene, postCamera);
           const staticVis = staticPools.map((p) => p.mesh.visible);
@@ -2236,26 +2359,35 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
       }
       if (!usedStaticCache) {
         if (power.staticCache) staticCacheBypasses++;
+        setSubViewport(target.draw, subW, subH);
         renderer.setRenderTarget(target.draw);
         if (reversed) depthBuffer.setReversed(true);
         renderer.clear(true, true, false);
         renderer.render(scene, eyeCamera);
         if (reversed) depthBuffer.setReversed(false);
-        if (unpackScene) {
-          unpackUniforms.tPacked.value = target.draw.texture;
-          renderer.setRenderTarget(target.out);
-          renderer.render(unpackScene, postCamera);
-        }
+      }
+      if (unpackScene) {
+        unpackUniforms.tPacked.value = target.draw.texture;
+        setSubViewport(target.out, subW, subH);
+        renderer.setRenderTarget(target.out);
+        renderer.render(unpackScene, postCamera);
       }
       mark('town');
       if (halfInk) {
-        renderer.setRenderTarget(inkTarget());
+        const irt = inkTarget();
+        setSubViewport(irt, inkSubW, inkSubH);
+        renderer.setRenderTarget(irt);
         renderer.render(inkScene, postCamera);
         mark('ink');
       }
       if (power.haloDownsample && grade.glow > 0.01 && cu.uHalo.value > 0) {
         const hrt = haloTarget();
+        const haloSubW = renderScale < 1 ? Math.max(1, Math.min(hrt.width, subW >> 2)) : hrt.width;
+        const haloSubH = renderScale < 1 ? Math.max(1, Math.min(hrt.height, subH >> 2)) : hrt.height;
+        setSubViewport(hrt, haloSubW, haloSubH);
         haloUniforms.uInvSize.value.set(1 / width, 1 / height);
+        cu.uHaloUvScale.value.set(haloSubW / hrt.width, haloSubH / hrt.height);
+        cu.uHaloUvMax.value.set((haloSubW - 0.5) / hrt.width, (haloSubH - 0.5) / hrt.height);
         renderer.setRenderTarget(hrt);
         renderer.render(haloScene, postCamera);
         mark('halo');
@@ -2268,7 +2400,8 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
         const at = lens ? lens.eye : frame.target;
         const w = signals.wind(at[0], at[2]);
         const eye = lens ? { eye: { at: lens.eye, forward: lens.forward } } : {};
-        if (precip.update({ pixelRatio, frame, rain: weather.rain, snow: weather.snow, wind: w, grade, night: grade.glow, seconds, dt: Math.max(0, dt), ...eye })) {
+        const precipPR = basePixelRatio / (0.5 * (uvScaleX + uvScaleY));
+        if (precip.update({ pixelRatio: precipPR, frame, rain: weather.rain, snow: weather.snow, wind: w, grade, night: grade.glow, seconds, dt: Math.max(0, dt), ...eye })) {
           if (reversed) depthBuffer.setReversed(true);
           renderer.render(precip.scene, eyeCamera);
           if (reversed) depthBuffer.setReversed(false);
@@ -2325,15 +2458,15 @@ export function createTownView(canvas: HTMLCanvasElement, opts: ViewOptions = {}
       heightRT.dispose();
       shadeRT.dispose();
       disposeTarget(town);
-      if (staticTown) disposeTarget(staticTown);
+      disposeStaticTown();
       if (eye) disposeTarget(eye);
       unpackMaterial?.dispose();
       inkRT?.dispose();
-      haloRT?.dispose();
+      disposeHaloRT();
       slotTex.dispose();
       windTex.dispose();
       noiseTex.dispose();
-      baked.dispose();
+      baked?.dispose();
       screenGeometry.dispose();
       for (const m of [surfaceMaterial, bareMaterial, moverMaterial, capMaterial, overlayMaterial, paperMaterial, compositeMaterial, inkMaterial, haloMaterial, staticCopyMaterial, heightMaterial, shadeMaterial, ghostMaterial, ghostComposite]) m.dispose();
       if (persp) for (const m of Object.values(persp)) m?.dispose();

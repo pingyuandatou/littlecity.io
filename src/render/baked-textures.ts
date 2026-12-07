@@ -29,6 +29,7 @@ export const COBBLE_CELLS = 16;
 export const HATCH_TAM_BASE_STROKES = 32;
 export const PAPER_HF_TILE_PX = 256;
 export const PAPER_MOTT_TILE_PX = 1024;
+export const BAKED_ANISOTROPY = 4;
 
 export interface BakedTextures {
   readonly paper: THREE.DataTexture;
@@ -365,7 +366,7 @@ function downsampleMip(src: MipLevel): MipLevel {
   return { data, width: w, height: h };
 }
 
-function buildHatchTamTexture(): THREE.DataTexture {
+function buildHatchTamTexture(anisotropy: number): THREE.DataTexture {
   // Levels 0..5 (256..8): direct contrast-preserving synthesis with nested stroke counts.
   // Primary: 32, 16, 8, 4, 2, 1 (8 texels per stroke at every level).
   // Cross:   24, 12, 6, 3, 2, 1 (~0.75x primary, matching original hp / 1.3).
@@ -389,13 +390,14 @@ function buildHatchTamTexture(): THREE.DataTexture {
   tex.wrapT = THREE.RepeatWrapping;
   tex.minFilter = THREE.LinearMipmapLinearFilter;
   tex.magFilter = THREE.LinearFilter;
+  tex.anisotropy = anisotropy;
   tex.generateMipmaps = false;
   tex.unpackAlignment = 1;
   tex.needsUpdate = true;
   return tex;
 }
 
-function buildCobbleTexture(): THREE.DataTexture {
+function buildCobbleTexture(anisotropy: number): THREE.DataTexture {
   const S = BAKED_TEX_SIZE;
   const C = COBBLE_CELLS;
   const data = new Uint8Array(S * S * 4);
@@ -463,6 +465,7 @@ function buildCobbleTexture(): THREE.DataTexture {
   tex.wrapT = THREE.RepeatWrapping;
   tex.minFilter = THREE.LinearMipmapLinearFilter;
   tex.magFilter = THREE.LinearFilter;
+  tex.anisotropy = anisotropy;
   tex.generateMipmaps = true;
   tex.unpackAlignment = 1;
   tex.needsUpdate = true;
@@ -470,11 +473,12 @@ function buildCobbleTexture(): THREE.DataTexture {
 }
 
 /** Creates the shared set of pre-baked 2D tileable NPR textures. */
-export function createBakedTextures(): BakedTextures {
+export function createBakedTextures(maxAnisotropy = BAKED_ANISOTROPY): BakedTextures {
+  const anisotropy = Math.max(1, Math.min(BAKED_ANISOTROPY, Math.floor(maxAnisotropy)));
   const paper = buildPaperTexture();
   const noise2D = buildNoise2DTexture();
-  const hatchTAM = buildHatchTamTexture();
-  const cobble = buildCobbleTexture();
+  const hatchTAM = buildHatchTamTexture(anisotropy);
+  const cobble = buildCobbleTexture(anisotropy);
 
   return {
     paper,

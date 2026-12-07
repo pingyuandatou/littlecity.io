@@ -1,8 +1,8 @@
 import * as THREE from 'three';
 import { describe, expect, it, vi } from 'vitest';
-import { BAKED_TEX_SIZE, createBakedTextures } from './baked-textures';
+import { BAKED_ANISOTROPY, BAKED_TEX_SIZE, createBakedTextures } from './baked-textures';
 import { packOutputs } from './packed';
-import { compositeFragment, haloDownsampleFragment, staticCopyFragment } from './shaders/composite';
+import { compositeFragment, haloDownsampleFragment, staticCopyFragment, staticCopyPackedFragment } from './shaders/composite';
 import { surfaceFragment } from './shaders/surface';
 
 interface RawMip {
@@ -118,11 +118,30 @@ describe('createBakedTextures', () => {
 
     expect(t.hatchTAM.minFilter).toBe(THREE.LinearMipmapLinearFilter);
     expect(t.hatchTAM.generateMipmaps).toBe(false);
+    expect(t.hatchTAM.anisotropy).toBe(BAKED_ANISOTROPY);
 
     expect(t.cobble.minFilter).toBe(THREE.LinearMipmapLinearFilter);
     expect(t.cobble.generateMipmaps).toBe(true);
+    expect(t.cobble.anisotropy).toBe(BAKED_ANISOTROPY);
 
     t.dispose();
+  });
+
+  it('clamps hatchTAM and cobble anisotropy to [1, min(4, maxAnisotropy)]', () => {
+    const low = createBakedTextures(0);
+    expect(low.hatchTAM.anisotropy).toBe(1);
+    expect(low.cobble.anisotropy).toBe(1);
+    low.dispose();
+
+    const mid = createBakedTextures(2);
+    expect(mid.hatchTAM.anisotropy).toBe(2);
+    expect(mid.cobble.anisotropy).toBe(2);
+    mid.dispose();
+
+    const high = createBakedTextures(16);
+    expect(high.hatchTAM.anisotropy).toBe(4);
+    expect(high.cobble.anisotropy).toBe(4);
+    high.dispose();
   });
 
   it('builds a full contrast-preserving nested mip chain (256..1) for hatchTAM', () => {
@@ -300,8 +319,17 @@ describe('Phase 1 shader contracts', () => {
     expect(compositeFragment).toContain('if (uStars > 0.0 && bg > 0.5 && PAGE_STARS)');
     expect(compositeFragment).toContain('out float nearD');
 
+    expect(compositeFragment).toContain('uniform vec2 uUvScale;');
+    expect(compositeFragment).toContain('uniform vec2 uUvMax;');
+    expect(compositeFragment).toContain('uniform vec2 uInkUvScale;');
+    expect(compositeFragment).toContain('uniform vec2 uInkUvMax;');
+    expect(compositeFragment).toContain('uniform vec2 uHaloUvScale;');
+    expect(compositeFragment).toContain('uniform vec2 uHaloUvMax;');
+
     expect(haloDownsampleFragment).toContain('uniform sampler2D tColor;');
     expect(haloDownsampleFragment).toContain('uniform vec2 uInvSize;');
+    expect(haloDownsampleFragment).toContain('uniform vec2 uUvScale;');
+    expect(haloDownsampleFragment).toContain('uniform vec2 uUvMax;');
     expect(haloDownsampleFragment).toContain('uniform float uFestive;');
     expect(haloDownsampleFragment).toContain('uniform vec3 uLampWarm;');
 
@@ -311,5 +339,11 @@ describe('Phase 1 shader contracts', () => {
     expect(staticCopyFragment).toContain('layout(location = 0) out vec4 oColor;');
     expect(staticCopyFragment).toContain('layout(location = 1) out vec4 oId;');
     expect(staticCopyFragment).toContain('gl_FragDepth');
+
+    expect(staticCopyPackedFragment).toContain('uniform highp usampler2D tPacked;');
+    expect(staticCopyPackedFragment).toContain('uniform sampler2D tDepth;');
+    expect(staticCopyPackedFragment).toContain('layout(location = 0) out highp uvec4 oPacked;');
+    expect(staticCopyPackedFragment).toContain('texelFetch(tPacked, p, 0)');
+    expect(staticCopyPackedFragment).toContain('gl_FragDepth');
   });
 });

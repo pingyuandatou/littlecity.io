@@ -160,6 +160,16 @@ uniform sampler2D tHalo;
 #endif
 uniform vec2 uOut;         // this pass's target size, device pixels
 uniform float uPR;         // device pixels per CSS pixel in this target
+uniform vec2 uUvScale;     // active sub-viewport scale in tColor/tId/tDepth UV space (1, 1 at full res)
+uniform vec2 uUvMax;       // upper UV clamp (subSize - 0.5) / fullSize to prevent edge bleed
+#ifdef INK_TEX
+uniform vec2 uInkUvScale;  // active sub-viewport scale in tInk UV space
+uniform vec2 uInkUvMax;    // upper UV clamp in tInk UV space
+#endif
+#ifdef HALO_TEX
+uniform vec2 uHaloUvScale; // active sub-viewport scale in tHalo UV space
+uniform vec2 uHaloUvMax;   // upper UV clamp in tHalo UV space
+#endif
 uniform vec2 uOrigin;      // the world origin on screen, CSS pixels from the bottom left
 uniform float uTime;
 uniform vec3 uEye;         // the camera: centre of its plane, right and up times the half size,
@@ -236,6 +246,8 @@ vec4 n3(vec3 p){
   return textureLod(tNoise, (i + f * f * (3.0 - 2.0 * f) + 0.5) / 32.0, 0.0);
 }
 
+vec2 sampleUv(vec2 uv){ return clamp(uv, vec2(0.0), uUvMax); }
+
 #ifdef INK_TEX
 // Half-res ink path: only ink density (pen.w) is needed, and only on pixels with e > 0.0.
 float penDensityAt(vec2 uv, float t, float d){
@@ -259,13 +271,14 @@ float penDensityAt(vec2 uv, float t, float d){
 // follows the zoom in powers of two, blended (as the hatching's spacing is), so the wobble stays
 // about five pixels long at every zoom and nothing jumps while zooming.
 vec4 penAt(vec2 uv, float t, out float nearD){
-  vec2 r = 2.0 * uPR / uOut;
-  float d = texture(tDepth, uv).x;
+  vec2 r = 2.0 * uPR / uOut * uUvScale;
+  vec2 dUv = uv * uUvScale;
+  float d = texture(tDepth, sampleUv(dUv)).x;
 #ifdef INK_2TAP
-  d = NEARER(d, NEARER(texture(tDepth, uv + r * 0.7071).x, texture(tDepth, uv - r * 0.7071).x));
+  d = NEARER(d, NEARER(texture(tDepth, sampleUv(dUv + r * 0.7071)).x, texture(tDepth, sampleUv(dUv - r * 0.7071)).x));
 #else
-  d = NEARER(d, NEARER(texture(tDepth, uv + vec2(r.x, 0.0)).x, texture(tDepth, uv - vec2(r.x, 0.0)).x));
-  d = NEARER(d, NEARER(texture(tDepth, uv + vec2(0.0, r.y)).x, texture(tDepth, uv - vec2(0.0, r.y)).x));
+  d = NEARER(d, NEARER(texture(tDepth, sampleUv(dUv + vec2(r.x, 0.0))).x, texture(tDepth, sampleUv(dUv - vec2(r.x, 0.0))).x));
+  d = NEARER(d, NEARER(texture(tDepth, sampleUv(dUv + vec2(0.0, r.y))).x, texture(tDepth, sampleUv(dUv - vec2(0.0, r.y))).x));
 #endif
   nearD = d;
   vec2 ndc = uv * 2.0 - 1.0;
@@ -296,7 +309,7 @@ vec3 decN(vec4 s){ vec2 xy = s.xy * 2.0 - 1.0; return vec3(xy, sqrt(max(0.0, 1.0
 float surfaceEdgeAt(vec2 uv, vec2 px, vec4 s0){
   vec3 n0 = decN(s0);
   vec2 ox = vec2(px.x * INNER, 0.0), oy = vec2(0.0, px.y * INNER);
-  vec4 sa = texture(tId, uv + ox), sb = texture(tId, uv - ox), sc = texture(tId, uv + oy), sd = texture(tId, uv - oy);
+  vec4 sa = texture(tId, sampleUv(uv + ox)), sb = texture(tId, sampleUv(uv - ox)), sc = texture(tId, sampleUv(uv + oy)), sd = texture(tId, sampleUv(uv - oy));
   float eId = step(0.5 / 255.0, abs(sa.z - s0.z) + abs(sa.w - s0.w));
   eId = max(eId, step(0.5 / 255.0, abs(sb.z - s0.z) + abs(sb.w - s0.w)));
   eId = max(eId, step(0.5 / 255.0, abs(sc.z - s0.z) + abs(sc.w - s0.w)));
@@ -313,8 +326,9 @@ float surfaceEdgeAt(vec2 uv, vec2 px, vec4 s0){
 // picture) and draw a row of scribble.
 float depthEdgeAt(vec2 uv, vec2 px, vec4 s0){
   ivec2 size = textureSize(tDepth, 0);
-  ivec2 o = min(max(ivec2(1), ivec2(px * vec2(size) + 0.5)), (size - 1) / 2);
-  ivec2 c = clamp(ivec2(floor(uv * vec2(size))), o, size - 1 - o);
+  ivec2 sub = clamp(ivec2(vec2(size) * uUvScale + 0.5), ivec2(1), size);
+  ivec2 o = min(max(ivec2(1), ivec2(px * vec2(size) + 0.5)), max(ivec2(0), (sub - 1) / 2));
+  ivec2 c = clamp(ivec2(floor(uv * vec2(size))), o, sub - 1 - o);
   float dm = texelFetch(tDepth, c, 0).x;
   float da = texelFetch(tDepth, c + ivec2(o.x, 0), 0).x, db = texelFetch(tDepth, c - ivec2(o.x, 0), 0).x;
   float dc = texelFetch(tDepth, c + ivec2(0, o.y), 0).x, dd = texelFetch(tDepth, c - ivec2(0, o.y), 0).x;
@@ -342,17 +356,17 @@ float depthEdgeAt(vec2 uv, vec2 px, vec4 s0){
 // Center tId is fetched once per sub-sample and shared across surfaceEdgeAt & depthEdgeAt while
 // strictly preserving each variant's aggregation order.
 float edge(vec2 uv, float thick){
-  vec2 px = thick * uPR * 0.5 / uOut;
-  vec2 q = 0.5 / uOut;
+  vec2 px = thick * uPR * 0.5 / uOut * uUvScale;
+  vec2 q = 0.5 / uOut * uUvScale;
   vec2 t1 = vec2(q.x, 0.5 * q.y), t3 = vec2(-q.x, -0.5 * q.y);
-  vec4 s1 = texture(tId, uv + t1), s3 = texture(tId, uv + t3);
+  vec4 s1 = texture(tId, sampleUv(uv + t1)), s3 = texture(tId, sampleUv(uv + t3));
 #ifdef INK_2TAP
   float surf = 0.5 * (surfaceEdgeAt(uv + t1, px, s1) + surfaceEdgeAt(uv + t3, px, s3));
   float depth = 0.5 * (depthEdgeAt(uv + t1, px, s1) + depthEdgeAt(uv + t3, px, s3));
   return max(surf, depth);
 #else
   vec2 t2 = vec2(-0.5 * q.x, q.y), t4 = vec2(0.5 * q.x, -q.y);
-  vec4 s2 = texture(tId, uv + t2), s4 = texture(tId, uv + t4);
+  vec4 s2 = texture(tId, sampleUv(uv + t2)), s4 = texture(tId, sampleUv(uv + t4));
 #ifdef FINE_DEPTH
   return 0.25 * (max(surfaceEdgeAt(uv + t1, px, s1), depthEdgeAt(uv + t1, px, s1)) + max(surfaceEdgeAt(uv + t2, px, s2), depthEdgeAt(uv + t2, px, s2))
                + max(surfaceEdgeAt(uv + t3, px, s3), depthEdgeAt(uv + t3, px, s3)) + max(surfaceEdgeAt(uv + t4, px, s4), depthEdgeAt(uv + t4, px, s4)));
@@ -368,6 +382,7 @@ float edge(vec2 uv, float thick){
 void main(){
   vec2 fc = gl_FragCoord.xy / uPR;     // CSS pixels, so grain and wobble do not depend on the pixel ratio
   vec2 fw = fc - uOrigin;              // ... and these follow the world when the view pans
+  vec2 sUv = vUv * uUvScale;
   float t = uBoil * floor(uTime * 2.0) * 17.31;
   float steady = min(uWobble, 1.0);
 
@@ -397,9 +412,9 @@ void main(){
   }
 #endif
   float weight = mix(1.0, 0.72 + 0.56 * pen.z, steady);
-  float e = edge(vUv + pen.xy * uWobble * uPR / uOut, thick * weight);
+  float e = edge((vUv + pen.xy * uWobble * uPR / uOut) * uUvScale, thick * weight);
 #else
-  float e = texture(tInk, vUv).r;
+  float e = texture(tInk, clamp(vUv * uInkUvScale, vec2(0.0), uInkUvMax)).r;
 #endif
 
 #if defined(INK_ONLY)
@@ -407,15 +422,15 @@ void main(){
 #elif defined(GHOST)
   // The ghost preview over the finished page: its wash, graded like the page, outlined in pencil
   // (graphite: lighter than the pen, and the pressure comes and goes along the stroke).
-  vec4 c0 = texture(tColor, vUv);
+  vec4 c0 = texture(tColor, sampleUv(sUv));
   vec3 wash = c0.rgb * uTint;
   wash = mix(vec3(dot(wash, vec3(0.299, 0.587, 0.114))), wash, uSat) + uLift;
   float pencil = clamp(e * 1.15, 0.0, 1.0) * (0.55 + 0.45 * n2(fw * 0.13 + 5.0 + t));
   vec3 lead = mix(uInk, uTint * 0.7, 0.28);
   oColor = vec4(mix(wash * c0.a, lead, pencil), 1.0 - (1.0 - c0.a) * (1.0 - pencil));
 #else
-  vec4 c0 = texture(tColor, vUv);
-  vec4 sid = texture(tId, vUv);
+  vec4 c0 = texture(tColor, sampleUv(sUv));
+  vec4 sid = texture(tId, sampleUv(sUv));
   float bg = 1.0 - step(0.5 / 255.0, sid.z + sid.w);     // bare paper
   vec3 col = c0.rgb;
   float glow = c0.a;
@@ -435,7 +450,7 @@ void main(){
   if (uGlow > 0.01 && uHalo > 0.0) {
     // A warm halo round anything lit: 1/4-res blurred buffer (HALO_TEX) or two rings of taps on glow.
 #ifdef HALO_TEX
-    vec4 hb = texture(tHalo, vUv);
+    vec4 hb = texture(tHalo, clamp(vUv * uHaloUvScale, vec2(0.0), uHaloUvMax));
     g += hb.rgb * hb.a * uHalo * uGlow * (1.0 - glow) * 0.55;
 #else
     float h = 0.0;
@@ -443,10 +458,10 @@ void main(){
 #ifdef HALO_FAST
     for (int i = 0; i < 8; i++) {
       float a = float(i) * 0.7854;
-      vec2 d = vec2(cos(a), sin(a)) * uPR / uOut;
+      vec2 d = vec2(cos(a), sin(a)) * uPR / uOut * uUvScale;
       bool outer = (i & 1) == 1;
       float w = outer ? 0.6 : 1.0;
-      vec4 tap = texture(tColor, vUv + d * (outer ? 9.5 : 4.5));
+      vec4 tap = texture(tColor, sampleUv(sUv + d * (outer ? 9.5 : 4.5)));
       h += w * tap.a;
       hc += w * tap.rgb * tap.a;
     }
@@ -456,8 +471,8 @@ void main(){
 #else
     for (int i = 0; i < 8; i++) {
       float a = float(i) * 0.7854;
-      vec2 d = vec2(cos(a), sin(a)) * uPR / uOut;
-      vec4 t1 = texture(tColor, vUv + d * 4.5), t2 = texture(tColor, vUv + d * 10.0);
+      vec2 d = vec2(cos(a), sin(a)) * uPR / uOut * uUvScale;
+      vec4 t1 = texture(tColor, sampleUv(sUv + d * 4.5)), t2 = texture(tColor, sampleUv(sUv + d * 10.0));
       h += t1.a + 0.6 * t2.a;
       hc += t1.rgb * t1.a + 0.6 * t2.rgb * t2.a;
     }
@@ -550,7 +565,7 @@ void main(){
   float centerDepth = 0.0;
   bool hasCenterDepth = false;
   if (uFog > 0.0) {
-    centerDepth = texture(tDepth, vUv).x;
+    centerDepth = texture(tDepth, sampleUv(sUv)).x;
     hasCenterDepth = true;
     vec2 ndc = vUv * 2.0 - 1.0;
 #ifdef PERSP
@@ -566,7 +581,7 @@ void main(){
   }
   if (e > 0.0) {
 #ifdef INK_TEX
-    float penW = steady > 0.0 ? penDensityAt(vUv, t, hasCenterDepth ? centerDepth : texture(tDepth, vUv).x) : 1.0;
+    float penW = steady > 0.0 ? penDensityAt(vUv, t, hasCenterDepth ? centerDepth : texture(tDepth, sampleUv(sUv)).x) : 1.0;
 #else
     float penW = pen.w;
 #endif
@@ -611,24 +626,28 @@ in vec2 vUv;
 out vec4 oColor;
 uniform sampler2D tColor;
 uniform vec2 uInvSize;     // 1 CSS pixel in UV space: (1 / cssWidth, 1 / cssHeight) == uPR / uOut
+uniform vec2 uUvScale;     // active sub-viewport scale in tColor UV space (1, 1 at full res)
+uniform vec2 uUvMax;       // upper UV clamp (subSize - 0.5) / fullSize to prevent edge bleed
 uniform float uFestive;
 uniform vec3 uLampWarm;
+vec2 clampUv(vec2 uv){ return clamp(uv, vec2(0.0), uUvMax); }
 void main(){
-  vec4 c0 = texture(tColor, vUv);
+  vec2 uv = vUv * uUvScale;
+  vec4 c0 = texture(tColor, clampUv(uv));
   float h = c0.a * 2.0;
   vec3 hc = c0.rgb * c0.a * 2.0;
-  vec2 r1 = uInvSize * 3.5;
-  vec2 r2 = uInvSize * 5.5;
-  vec4 t0 = texture(tColor, vUv + vec2(r1.x, 0.0));
-  vec4 t1 = texture(tColor, vUv - vec2(r1.x, 0.0));
-  vec4 t2 = texture(tColor, vUv + vec2(0.0, r1.y));
-  vec4 t3 = texture(tColor, vUv - vec2(0.0, r1.y));
+  vec2 r1 = uInvSize * uUvScale * 3.5;
+  vec2 r2 = uInvSize * uUvScale * 5.5;
+  vec4 t0 = texture(tColor, clampUv(uv + vec2(r1.x, 0.0)));
+  vec4 t1 = texture(tColor, clampUv(uv - vec2(r1.x, 0.0)));
+  vec4 t2 = texture(tColor, clampUv(uv + vec2(0.0, r1.y)));
+  vec4 t3 = texture(tColor, clampUv(uv - vec2(0.0, r1.y)));
   h += t0.a + t1.a + t2.a + t3.a;
   hc += t0.rgb * t0.a + t1.rgb * t1.a + t2.rgb * t2.a + t3.rgb * t3.a;
-  vec4 d0 = texture(tColor, vUv + vec2(r2.x, r2.y));
-  vec4 d1 = texture(tColor, vUv + vec2(-r2.x, r2.y));
-  vec4 d2 = texture(tColor, vUv + vec2(r2.x, -r2.y));
-  vec4 d3 = texture(tColor, vUv + vec2(-r2.x, -r2.y));
+  vec4 d0 = texture(tColor, clampUv(uv + vec2(r2.x, r2.y)));
+  vec4 d1 = texture(tColor, clampUv(uv + vec2(-r2.x, r2.y)));
+  vec4 d2 = texture(tColor, clampUv(uv + vec2(r2.x, -r2.y)));
+  vec4 d3 = texture(tColor, clampUv(uv + vec2(-r2.x, -r2.y)));
   h += 0.6 * (d0.a + d1.a + d2.a + d3.a);
   hc += 0.6 * (d0.rgb * d0.a + d1.rgb * d1.a + d2.rgb * d2.a + d3.rgb * d3.a);
   vec3 tint = h > 1e-4 ? hc / h : uLampWarm;
@@ -654,6 +673,23 @@ void main(){
   ivec2 p = ivec2(gl_FragCoord.xy);
   oColor = texelFetch(tColor, p, 0);
   oId = texelFetch(tId, p, 0);
+  gl_FragDepth = texelFetch(tDepth, p, 0).x;
+}
+`;
+
+/**
+ * Restores a cached packed static G-buffer (`tPacked`, `tDepth`) into the active RGBA16UI packed
+ * target + depth buffer on Direct3D/ANGLE (Windows) without WebGL2 `blitFramebuffer` quirks.
+ */
+export const staticCopyPackedFragment = /* glsl */ `
+precision highp float;
+precision highp sampler2D;
+uniform highp usampler2D tPacked;
+uniform sampler2D tDepth;
+layout(location = 0) out highp uvec4 oPacked;
+void main(){
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  oPacked = texelFetch(tPacked, p, 0);
   gl_FragDepth = texelFetch(tDepth, p, 0).x;
 }
 `;
