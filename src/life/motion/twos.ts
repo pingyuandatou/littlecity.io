@@ -26,6 +26,7 @@ export function onTwos(seconds: number, phase = 0): number {
 }
 
 export class Twos {
+  private readonly phaseOffset: number;
   private acc: number;
   private carry = 0;
   private seeded: boolean;
@@ -33,7 +34,8 @@ export class Twos {
   constructor(phase = 0) {
     // Start part-way to the first drawing, by the item's phase.
     const offset = ((phase % 1) + 1) % 1;
-    this.acc = offset / MOTION.poseFps;
+    this.phaseOffset = offset / MOTION.poseFps;
+    this.acc = this.phaseOffset;
     this.seeded = offset > 0;
   }
 
@@ -42,10 +44,11 @@ export class Twos {
     if (lifeIdleSync()) {
       // In 12–15 Hz idle viewing, every delivered frame IS an "on-twos" drawing: coalesce any
       // pending real elapsed time + dt so poses step cleanly on every tick without dropping frames
-      // or double-stepping.
+      // or double-stepping. Restore `phaseOffset` (with `seeded = false`) so exiting back to 60 Hz
+      // active mode preserves each instance's stagger without adding phantom elapsed time.
       const step = this.carry + dt;
       this.carry = 0;
-      this.acc = 0;
+      this.acc = this.phaseOffset;
       this.seeded = false;
       return step > 0 ? step : 0;
     }

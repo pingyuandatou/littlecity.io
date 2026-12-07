@@ -114,4 +114,61 @@ describe('synchronized on-twos idle cadence', () => {
     expect(activeTicks).toBe(MOTION.poseFps);
     expect(total).toBeCloseTo(3 / 60 + 2, 6);
   });
+
+  test('preserves phase staggering across multiple Twos instances after entering and exiting lifeIdleSync', () => {
+    const phases = [0, 0.2, 0.4, 0.6, 0.8];
+    const actors = phases.map((p) => new Twos(p));
+    const totals = phases.map(() => 0);
+
+    // Warm up at 60 Hz active (1 second)
+    for (let f = 0; f < 60; f++) {
+      let fired = 0;
+      actors.forEach((tw, i) => {
+        const s = tw.tick(1 / 60);
+        if (s > 0) {
+          fired++;
+          totals[i]! += s;
+        }
+      });
+      expect(fired).toBeLessThanOrEqual(1);
+    }
+
+    // Enter 15 Hz idle sync (2 seconds)
+    setLifeIdleSync(true);
+    for (let f = 0; f < 30; f++) {
+      actors.forEach((tw, i) => {
+        const s = tw.tick(1 / 15);
+        expect(s).toBeGreaterThan(0);
+        totals[i]! += s;
+      });
+    }
+
+    // Exit back to 60 Hz active (2 seconds = 120 frames): stagger must remain intact
+    setLifeIdleSync(false);
+    const ticksAfter = phases.map(() => 0);
+    const elapsedAfter = phases.map(() => 0);
+    let maxSimultaneous = 0;
+    for (let f = 0; f < 120; f++) {
+      let fired = 0;
+      actors.forEach((tw, i) => {
+        const s = tw.tick(1 / 60);
+        if (s > 0) {
+          fired++;
+          ticksAfter[i]!++;
+          elapsedAfter[i]! += s;
+          totals[i]! += s;
+        }
+      });
+      if (fired > maxSimultaneous) maxSimultaneous = fired;
+    }
+
+    // Every instance still runs at 12 Hz (24 ticks in 2s) and never collides with another slot.
+    expect(maxSimultaneous).toBe(1);
+    for (let i = 0; i < actors.length; i++) {
+      expect(ticksAfter[i]).toBe(MOTION.poseFps * 2);
+      // Real time is conserved (no phantom phaseOffset jump on idle exit): at most 1 pose period still in carry.
+      expect(elapsedAfter[i]!).toBeLessThanOrEqual(2 + 1e-6);
+      expect(elapsedAfter[i]!).toBeGreaterThan(2 - 1 / MOTION.poseFps - 1e-6);
+    }
+  });
 });

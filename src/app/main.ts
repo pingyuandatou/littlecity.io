@@ -36,10 +36,24 @@ import { raidsOf } from '@/life/raid/raids';
 import { applyCalendar } from '@/life/season';
 import { createSignals, type TownSignals } from '@/life/signals';
 import { createTownView, type CameraPose } from '@/render/index';
+import type { TownView } from '@/render/api';
 import { columnTops, fitTops } from '@/render/camera';
-import { createFramePacer, createLoopScheduler, defaultPowerMode, isPowerMode, POWER_KEY, powerProfile, type FrameScheduleDecision, type LoopScheduler, type PowerMode } from '@/render/power';
+import {
+  createFramePacer,
+  createLoopScheduler,
+  defaultPowerMode,
+  isPowerMode,
+  POWER_KEY,
+  powerProfile,
+  type FrameScheduleDecision,
+  type LoopScheduler,
+  type LoopState,
+  type PowerMode,
+  type PowerProfile,
+} from '@/render/power';
 import { createGovernor, deviceLevel, startLevel, type Governor } from '@/render/quality';
 import { resumeSharedAudio, suspendSharedAudio } from '@/life/sound/context';
+import { MUSIC_VOLUME_DEFAULT, MUSIC_VOLUME_EVENT, MUSIC_VOLUME_KEY, readVolume } from '@/life/sound/volume';
 import { createPace } from './pace';
 import type { ShapePlan } from '@/resolve/plan';
 import { buildScenario, scenarioResolveOptions, type CameraSpec, type Scenario } from '@/scenario';
@@ -148,10 +162,35 @@ const fpsParam = Number(params.get('fps'));
 const fpsOverride = params.has('fps') && Number.isFinite(fpsParam) && fpsParam > 0 ? fpsParam : null;
 const phone = isPhone();
 let currentPowerProfile = powerProfile(powerMode, phone);
+type ExtendedTownView = TownView & {
+  isCameraMoving?(): boolean;
+  isInteractiveDown?(): boolean;
+  setPower?(profile: PowerProfile, opts?: { skipApply?: boolean }): void;
+};
+type ExtendedGovernor = Governor & {
+  readonly stable?: boolean;
+  skipFrames?(n: number): void;
+  setInteractiveDown?(active: boolean): void;
+  softenLockout?(): void;
+};
+type CreateGovernorFn = (
+  levels: number,
+  start?: number,
+  rough?: (level: number) => boolean,
+  opts?: { software?: boolean },
+) => ExtendedGovernor;
+const SOFTWARE_GPU = /swiftshader|llvmpipe|softpipe|basic render|software/i;
+
 const pacer = createFramePacer(currentPowerProfile, fpsOverride);
 let scheduler: LoopScheduler | null = null;
+let singleWakePending = false;
 function wakeLoop(kind: 'active' | 'single' = 'active'): void {
-  if (kind === 'active') pacer.touch(performance.now());
+  if (kind === 'active') {
+    singleWakePending = false;
+    pacer.touch(performance.now());
+  } else {
+    singleWakePending = true;
+  }
   scheduler?.wake(kind);
 }
 
@@ -164,6 +203,7 @@ const view = createTownView(canvas, {
   ...(drawParam === 'packed' || drawParam === 'plain' ? { packed: drawParam === 'packed' } : {}),
   power: currentPowerProfile,
 });
+const viewExt = view as ExtendedTownView;
 let signals: TownSignals = createSignals(start.world.seed);
 applyCalendar(signals, params.get('season') ?? scn?.season, params.get('weather') ?? scn?.weather, params.get('settle') === '1' || (scn !== undefined && (scn.season !== undefined || scn.weather !== undefined)));
 let life: LifeRuntime = createLife(view.stage, signals);
@@ -532,9 +572,20 @@ const QUALITY_KEY = 'lc:quality.2';
 let qualities: { pixelRatio: number; superSample: number; halfInk: boolean; rough?: true }[] = [];
 /** Levels differ by power mode and screen: a level is remembered for this mode and pixel ratio. */
 let qualityScreen = '';
-let governor: Governor | null = null;
+let governor: ExtendedGovernor | null = null;
+let persistedLevel = -1;
 
-function setupQuality(useRemembered: boolean): void {
+function rememberLevel(level: number): void {
+  if (persistedLevel === level) return;
+  persistedLevel = level;
+  try {
+    storage()?.setItem(QUALITY_KEY, `${qualityScreen}:${level}`);
+  } catch {
+    // Storage full or refused: it finds its level again next time.
+  }
+}
+
+function setupQuality(useRemembered: boolean, forceApply = false): void {
   qualities = view.quality?.().levels ?? [];
   const levelCount = qualities.length || 1;
   qualityScreen = `${powerMode}-${levelCount}@${window.devicePixelRatio}`;
@@ -543,6 +594,7 @@ function setupQuality(useRemembered: boolean): void {
     view.setQuality?.(pinned);
     setLifeLow(qualities[pinned]?.rough === true);
     governor = null;
+    persistedLevel = pinned;
     return;
   }
   const governed = levelCount > 1 && (qualityParam === 'auto' || (qualityParam === null && !automated));
@@ -559,9 +611,14 @@ function setupQuality(useRemembered: boolean): void {
       remembered,
     );
   }
-  if (firstLevel > 0) view.setQuality?.(firstLevel);
+  if (forceApply || firstLevel > 0) view.setQuality?.(firstLevel);
   setLifeLow(qualities[firstLevel]?.rough === true);
-  governor = governed ? createGovernor(levelCount, firstLevel, (i) => qualities[i]?.rough === true) : null;
+  persistedLevel = firstLevel;
+  governor = governed
+    ? (createGovernor as CreateGovernorFn)(levelCount, firstLevel, (i) => qualities[i]?.rough === true, {
+        software: SOFTWARE_GPU.test(gpu),
+      })
+    : null;
 }
 
 function setPowerMode(next: PowerMode): void {
@@ -573,10 +630,10 @@ function setPowerMode(next: PowerMode): void {
     // Storage full or refused: the choice lasts until the page closes.
   }
   currentPowerProfile = powerProfile(next, phone);
-  view.setPower?.(currentPowerProfile);
+  viewExt.setPower?.(currentPowerProfile, { skipApply: true });
   pacer.setProfile(currentPowerProfile);
   busyFrames = BUSY_FRAMES;
-  setupQuality(false);
+  setupQuality(false, true);
   wakeLoop('active');
 }
 
@@ -591,6 +648,31 @@ let lastCamTz = NaN;
 
 // ── the frame loop (Active VSync <-> Idle Timer <-> Deep-Sleep <-> Hidden) ─
 let last = performance.now();
+let prevLoopState: LoopState = document.visibilityState === 'hidden' ? 'hidden' : 'active';
+let sleepStartedAt = -Infinity;
+let musicSuspendedBySleep = false;
+
+function suspendSleepAudio(now: number): void {
+  if (sleepStartedAt === -Infinity) sleepStartedAt = now;
+  suspendSharedAudio();
+  if (!musicSuspendedBySleep && music.volume > 0) {
+    musicSuspendedBySleep = true;
+    window.dispatchEvent(new CustomEvent(MUSIC_VOLUME_EVENT, { detail: 0 }));
+  }
+}
+
+function resumeSleepAudio(now: number): void {
+  if (sleepStartedAt !== -Infinity) {
+    if (now - sleepStartedAt >= 60_000) governor?.softenLockout?.();
+    sleepStartedAt = -Infinity;
+  }
+  resumeSharedAudio();
+  if (musicSuspendedBySleep) {
+    musicSuspendedBySleep = false;
+    window.dispatchEvent(new CustomEvent(MUSIC_VOLUME_EVENT, { detail: readVolume(MUSIC_VOLUME_KEY, MUSIC_VOLUME_DEFAULT) }));
+  }
+}
+
 const loopScheduler = createLoopScheduler({
   now: () => performance.now(),
   scheduleRaf: (cb) => requestAnimationFrame(cb),
@@ -611,6 +693,8 @@ function startLoop(): void {
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') {
+    prevLoopState = 'hidden';
+    if (sleepStartedAt === -Infinity) sleepStartedAt = performance.now();
     loopScheduler.setHidden(true);
     leaving();
     suspendSharedAudio();
@@ -619,14 +703,17 @@ document.addEventListener('visibilitychange', () => {
     pacer.reset(last);
     if (focused) pacer.touch(last);
     else pacer.idleNow(last);
-    resumeSharedAudio();
+    resumeSleepAudio(last);
     loopScheduler.setHidden(false);
     loopScheduler.start();
   }
 });
 
 function frame(now: number, forced: boolean): FrameScheduleDecision {
-  if (document.visibilityState === 'hidden') return { state: 'sleep', intervalMs: 0 };
+  if (document.visibilityState === 'hidden') {
+    prevLoopState = 'hidden';
+    return { state: 'sleep', intervalMs: 0 };
+  }
 
   const cam = view.getCamera();
   const camMoved =
@@ -636,7 +723,7 @@ function frame(now: number, forced: boolean): FrameScheduleDecision {
     cam.target[0] !== lastCamTx ||
     cam.target[1] !== lastCamTy ||
     cam.target[2] !== lastCamTz;
-  const moving = camMoved || (ui?.fly.moving ?? false);
+  const moving = camMoved || (viewExt.isCameraMoving?.() ?? false) || (ui?.fly.moving ?? false);
   const active =
     moving ||
     (ui?.growth.active ?? false) ||
@@ -647,20 +734,28 @@ function frame(now: number, forced: boolean): FrameScheduleDecision {
 
   if (!focused && !active) pacer.idleNow(now);
 
+  const pacedActive = active || singleWakePending;
   const occluded = (ui?.occluded ?? false) && !active && !forced;
-  const wantState = occluded ? 'sleep' : pacer.loopState(now, active);
+  const wantState = occluded ? 'sleep' : pacer.loopState(now, pacedActive);
   if (wantState === 'sleep' && !forced) {
+    prevLoopState = 'sleep';
+    suspendSleepAudio(now);
     return { state: 'sleep', intervalMs: 0 };
   }
 
-  if (!forced && !pacer.shouldDraw(now, active)) {
-    return { state: wantState, intervalMs: pacer.targetIntervalMs(now, active) };
+  const due = pacer.shouldDraw(now, pacedActive);
+  if (!forced && !due) {
+    return { state: wantState, intervalMs: pacer.targetIntervalMs(now, pacedActive) };
   }
+  singleWakePending = false;
 
-  if (loopScheduler.wokeFromSleep) {
+  if (wantState === 'active' && prevLoopState !== 'active') {
+    governor?.skipFrames?.(2);
+  }
+  if (loopScheduler.wokeFromSleep && now - last > 200) {
     // Returning from 0 Hz deep-sleep or hidden tab: reset frame baseline so dt/governor stay clean.
     last = now;
-    busyFrames = Math.max(busyFrames, 1);
+    if (!governor?.skipFrames) busyFrames = Math.max(busyFrames, 2);
   }
 
   lastCamYaw = cam.yaw;
@@ -677,7 +772,8 @@ function frame(now: number, forced: boolean): FrameScheduleDecision {
   setLifeIdleSync(!active && targetFps > 0 && targetFps <= 20);
   if (governor) {
     // Keep governor thresholds aligned with intentional frame pacing so 15/12fps idle never downgrades quality.
-    governor.setTargetFrameMs?.(pacer.targetIntervalMs(now, active));
+    governor.setTargetFrameMs?.(pacer.targetIntervalMs(now, pacedActive));
+    governor.setInteractiveDown?.(viewExt.isInteractiveDown?.() ?? false);
     // A frame that built some of what mischief left waiting is judged without that work (a few ms, held to a
     // budget): it was left out altogether, and a fire lasts minutes, every frame of it with rebuilds waiting,
     // so a view too sharp to draw all those flames and ruins stayed too sharp until the fire was out.
@@ -685,12 +781,8 @@ function frame(now: number, forced: boolean): FrameScheduleDecision {
     if (next !== null) {
       view.setQuality?.(next);
       setLifeLow(qualities[next]?.rough === true);
-      try {
-        storage()?.setItem(QUALITY_KEY, `${qualityScreen}:${next}`);
-      } catch {
-        // Storage full or refused: it finds its level again next time.
-      }
     }
+    if (governor.stable !== false) rememberLevel(governor.level);
   }
   townWork = 0;
   if (busyFrames > 0) busyFrames--;
@@ -750,6 +842,7 @@ function frame(now: number, forced: boolean): FrameScheduleDecision {
     if (v) (statsStrip ??= createStatsStrip(ui.el)).show(v);
   }
   const postActive =
+    (viewExt.isCameraMoving?.() ?? false) ||
     (ui?.fly.moving ?? false) ||
     (ui?.growth.active ?? false) ||
     (ui?.pendingVisual ?? false) ||
@@ -758,6 +851,12 @@ function frame(now: number, forced: boolean): FrameScheduleDecision {
     (view.pending?.() ?? 0) > 0;
   const postOccluded = (ui?.occluded ?? false) && !postActive;
   const nextState = postOccluded ? 'sleep' : pacer.loopState(now, postActive);
+  if (nextState === 'sleep') {
+    suspendSleepAudio(now);
+  } else {
+    resumeSleepAudio(now);
+  }
+  prevLoopState = nextState;
   return { state: nextState, intervalMs: nextState === 'sleep' ? 0 : pacer.targetIntervalMs(now, postActive) };
 }
 if (document.visibilityState !== 'hidden') startLoop();

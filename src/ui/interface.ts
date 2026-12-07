@@ -25,7 +25,7 @@ import { createSlider, type SliderStop } from './slider';
 import type { CameraPose, Ghost, TownView } from '@/render/api';
 import type { PowerMode } from '@/render/power';
 import type { Game } from '@/app/game';
-import { brushAt, copyLook, landColumn, levelSteps, lineCells, planErase, planUse, treeSwap, type ActionContext, type Plan, type ToolState } from './actions';
+import { brushAt, copyLook, landColumn, levelSteps, lineCells, planErase, planUse, stairsRot, treeSwap, type ActionContext, type Plan, type ToolState } from './actions';
 import { el, iconButton, installTheme, isCoarsePointer, isPhone, PHONE_QUERY, setIcon } from './dom';
 import { createFeedback, wiggle, type Feedback } from './feedback';
 import { createFly, type FlyMode, type FlyPhase } from './fly';
@@ -39,12 +39,12 @@ import { copyText, download, downloadTown, makePostcard, readTownFile, shareLink
 import type { GestureSink } from './gestures';
 import { createGhostPace, ghostFor, ghostForLand, ghostForRun } from './ghost';
 import { createGuide, type Guide } from './guide';
-import { areaCorner, clampLength, createScrollSteps, growthOf, maxLengthOf, planRun, type Run } from './length';
+import { areaCorner, clampLength, createScrollSteps, groundDirection, growthOf, maxLengthOf, planRun, type Run } from './length';
 import { createMarkers } from './markers';
 import { createMenu } from './menu';
 import { createTownsSheet, type TownsHost } from './towns';
 import { faceZone, pickCell, type Pick } from './pick';
-import { allPieceIds, DRAWER_IDS, drawerItems, isLandTool, isMischiefTool, isToolId, paintsRuns, trayItem, type DrawerId, type ItemId } from './pieces';
+import { allPieceIds, DRAWER_IDS, drawerItems, isEdgePiece, isLandTool, isMischiefTool, isToolId, paintsRuns, trayItem, type DrawerId, type ItemId } from './pieces';
 import { createMischiefTools, HINTS_KEY as MISCHIEF_HINTS_KEY } from './mischief';
 import { createHand } from './hand';
 import { createCollector, createUnlockNotes, topOf, type Unlocked } from './unlock';
@@ -808,6 +808,7 @@ export function createInterface(host: InterfaceHost): Interface {
 
   // ── the ghost (mouse only) ─────────────────────────────────────────────
   let hoverAt: { x: number; y: number } | null = null;
+  let lastHoverSig = '';
   let ghostKey = '';
   let ghost: Ghost | null = null;
   let worldVersion = 0;
@@ -1231,22 +1232,74 @@ export function createInterface(host: InterfaceHost): Interface {
     zoom(factor, x, y) {
       recentre = null;
       view.zoomBy(factor, x, y);
-      if (hoverAt) ghostPace.want();
+      if (hoverAt) {
+        lastHoverSig = '';
+        ghostPace.want();
+      }
     },
     scroll: scrollLength,
     hover(x, y) {
       hoverAt = { x, y };
-      if (handHeld()) canvas.style.cursor = hand.hover(x, y) ? 'grab' : '';
+      if (handHeld()) {
+        const grab = hand.hover(x, y);
+        const nextCursor = grab ? 'grab' : '';
+        const prevCursor = canvas.style.cursor;
+        canvas.style.cursor = nextCursor;
+        const sig = grab ? 'hand:grab' : 'hand:none';
+        if (grab || sig !== lastHoverSig || nextCursor !== prevCursor) {
+          lastHoverSig = sig;
+          host.wake?.('single');
+        }
+        return;
+      }
+      if (placingRun || growth.active || tray.state.idle || isToolId(tray.state.item)) {
+        if (ghost !== null) {
+          ghostPace.want();
+          host.wake?.('single');
+        }
+        lastHoverSig = '';
+        return;
+      }
+      const seen = look(x, y);
+      let sig = '';
+      if (seen) {
+        const p = seen.pick;
+        const item = tray.state.item;
+        const len = heldLength();
+        const growthKind = growthOf(item);
+        const sub =
+          len !== null && len > 1
+            ? growthKind === 'area'
+              ? areaCorner(p).join()
+              : growthKind === 'ground'
+                ? `${faceZone(p) ?? ''}|${groundDirection(p)}`
+                : ''
+            : isLandTool(item)
+              ? `${landColumn(p).x},${landColumn(p).z}|${areaCorner(p).join()}`
+              : isEdgePiece(item)
+                ? `${faceZone(p) ?? ''}`
+                : item === 'stairs'
+                  ? `${stairsRot(p.target, p.point, seen.ctx)}`
+                  : '';
+        sig = `${worldVersion}|${item}|${tray.state.swatch}|${tray.state.style}|${len ?? ''}|${p.hit}|${p.cell}|${p.target}|${p.normal.join()}|${sub}`;
+      }
+      if (shownRun && hoverAt) showCount();
+      if (sig === lastHoverSig && (sig !== '' || ghost === null)) return;
+      lastHoverSig = sig;
       ghostPace.want();
       host.wake?.('single');
     },
     hoverEnd() {
+      const hadHand = handHeld() && canvas.style.cursor !== '';
       hand.hoverEnd();
+      if (hadHand) canvas.style.cursor = '';
       hoverAt = null;
+      lastHoverSig = '';
       shownRun = null;
+      const hadGhost = ghost !== null;
       setGhost(null, '');
       showCount();
-      host.wake?.('single');
+      if (hadGhost || hadHand) host.wake?.('single');
     },
     // A land tool held: a drag that starts on the land shapes it; one that starts on the sea turns the view.
     dragPaints(x, y) {

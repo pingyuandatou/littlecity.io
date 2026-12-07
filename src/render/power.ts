@@ -142,6 +142,8 @@ export interface FramePacer {
 
 /** Cadence tolerance so 60Hz/120Hz rAF jitter never skips an intended vsync tick. */
 const CADENCE_TOLERANCE = 0.92;
+/** Early-arrival tolerance for idle rAF gating (0.08), aligned with CADENCE_TOLERANCE = 0.92. */
+const IDLE_EARLY_TOLERANCE = 1 - CADENCE_TOLERANCE;
 
 export function createFramePacer(profile: PowerProfile, fpsOverride?: number | null): FramePacer {
   let current = profile;
@@ -268,7 +270,7 @@ export function createLoopScheduler(host: LoopSchedulerHost): LoopScheduler {
       rafId = null;
       if (!running || hidden) return;
       // If an idle timer woke a vsync early, wait one more vsync without drawing.
-      if (!forced && state === 'idle' && idlePeriod >= 45 && nextDue !== -Infinity && ts < nextDue - idlePeriod * 0.12) {
+      if (!forced && state === 'idle' && idlePeriod >= 45 && nextDue !== -Infinity && ts < nextDue - idlePeriod * IDLE_EARLY_TOLERANCE) {
         armRaf();
         return;
       }
@@ -372,14 +374,16 @@ export function createLoopScheduler(host: LoopSchedulerHost): LoopScheduler {
       if (wasSleeping) wokeFromSleep = true;
       if (kind === 'active') {
         state = 'active';
-        nextDue = -Infinity;
-        idlePeriod = 0;
+      } else if (wasSleeping) {
+        // Gentle paced wake from deep-sleep without forcing uncapped draws.
+        state = 'idle';
       }
+      nextDue = -Infinity;
+      idlePeriod = 0;
       if (timerId !== null) {
         host.cancelTimer(timerId);
         timerId = null;
       }
-      forced = true;
       if (rafId === null) {
         generation++;
         armRaf();

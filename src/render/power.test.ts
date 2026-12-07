@@ -310,14 +310,15 @@ describe('four-state foreground loop scheduler', () => {
     expect(rafs.size).toBe(0);
     expect(timers.size).toBe(0);
 
-    // Single-frame hover wake from deep-sleep: immediate forced rAF, marks wokeFromSleep
+    // Single-frame hover wake from deep-sleep: gentle paced rAF (never forced), marks wokeFromSleep
     decision = { state: 'sleep', intervalMs: 0 };
     sched.wake('single');
     expect(sched.wokeFromSleep).toBe(true);
+    expect(sched.state).toBe('idle');
     expect(rafs.size).toBe(1);
     fireRaf(5000);
     expect(frames.length).toBe(3);
-    expect(frames[2]!.forced).toBe(true);
+    expect(frames[2]!.forced).toBe(false);
     expect(sched.state).toBe('sleep');
     expect(rafs.size).toBe(0);
     expect(timers.size).toBe(0);
@@ -334,6 +335,189 @@ describe('four-state foreground loop scheduler', () => {
     sched.setHidden(false);
     expect(sched.state).toBe('active');
     expect(rafs.size).toBe(1);
+  });
+
+  test('wake(single) respects activeFps pacing in Eco 30fps, Idle, and Deep-Sleep (no 120Hz storm)', () => {
+    let clock = 0;
+    let nextId = 1;
+    const rafs = new Map<number, (ts: number) => void>();
+    const timers = new Map<number, { at: number; cb: () => void }>();
+    const pacer = createFramePacer(powerProfile('eco', true)); // 30fps active, 12fps idle, 30s sleep
+    let draws = 0;
+    let singlePending = false;
+
+    const sched = createLoopScheduler({
+      now: () => clock,
+      scheduleRaf: (cb) => {
+        const id = nextId++;
+        rafs.set(id, cb);
+        return id;
+      },
+      cancelRaf: (id) => {
+        rafs.delete(id);
+      },
+      scheduleTimer: (cb, ms) => {
+        const id = nextId++;
+        timers.set(id, { at: clock + ms, cb });
+        return id;
+      },
+      cancelTimer: (id) => {
+        timers.delete(id);
+      },
+      onFrame: (ts, forced) => {
+        const pacedActive = singlePending;
+        const wantState = pacer.loopState(ts, pacedActive);
+        if (wantState === 'sleep' && !forced) return { state: 'sleep', intervalMs: 0 };
+        const due = pacer.shouldDraw(ts, pacedActive);
+        if (!forced && !due) {
+          return { state: wantState, intervalMs: pacer.targetIntervalMs(ts, pacedActive) };
+        }
+        singlePending = false;
+        draws++;
+        const nextState = pacer.loopState(ts, false);
+        return { state: nextState, intervalMs: nextState === 'sleep' ? 0 : pacer.targetIntervalMs(ts, false) };
+      },
+    });
+
+    const tick120Hz = (ts: number): void => {
+      clock = ts;
+      for (const [id, t] of [...timers.entries()]) {
+        if (t.at <= ts) {
+          timers.delete(id);
+          t.cb();
+        }
+      }
+      const entries = [...rafs.entries()];
+      rafs.clear();
+      for (const [, cb] of entries) cb(ts);
+    };
+    const hoverWake = (): void => {
+      singlePending = true;
+      sched.wake('single');
+    };
+
+    // 1. Eco 30fps active: spamming wake('single') every 120Hz tick stays capped at 30fps
+    pacer.reset(0);
+    pacer.touch(0);
+    sched.start();
+    tick120Hz(0); // initial forced frame
+    draws = 0;
+    for (let i = 1; i <= 120; i++) {
+      hoverWake();
+      tick120Hz(i * (1000 / 120));
+    }
+    expect(draws).toBe(30);
+
+    // 2. Idle (after 1500ms): hover storm stays capped at Eco activeFps (30fps), then returns to idle timer
+    draws = 0;
+    for (let i = 1; i <= 120; i++) {
+      hoverWake();
+      tick120Hz(3000 + i * (1000 / 120));
+    }
+    expect(draws).toBe(30);
+    // Stop hovering: once the final queued hover frame lands on cadence, scheduler returns to idle timer.
+    for (let i = 121; i <= 124; i++) {
+      tick120Hz(3000 + i * (1000 / 120));
+    }
+    expect(sched.state).toBe('idle');
+    expect(timers.size).toBe(1);
+    expect(rafs.size).toBe(0);
+
+    // 3. Deep-Sleep (after 30_000ms): hover storm stays capped at 30fps, then returns to 0Hz sleep
+    draws = 0;
+    for (let i = 1; i <= 120; i++) {
+      hoverWake();
+      tick120Hz(40_000 + i * (1000 / 120));
+    }
+    expect(draws).toBe(30);
+    for (let i = 121; i <= 124; i++) {
+      tick120Hz(40_000 + i * (1000 / 120));
+    }
+    expect(sched.state).toBe('sleep');
+    expect(rafs.size).toBe(0);
+    expect(timers.size).toBe(0);
+  });
+
+  test('armRaf early-arrival tolerance aligns with CADENCE_TOLERANCE (0.08 / 0.92) without double-gate rejects', () => {
+    let clock = 0;
+    let nextId = 1;
+    const rafs = new Map<number, (ts: number) => void>();
+    const timers = new Map<number, { at: number; cb: () => void }>();
+    const pacer = createFramePacer(powerProfile('balanced', false)); // 15Hz idle (66.67ms)
+    let onFrameCalls = 0;
+    let rejectedByPacer = 0;
+    let drawn = 0;
+
+    const sched = createLoopScheduler({
+      now: () => clock,
+      scheduleRaf: (cb) => {
+        const id = nextId++;
+        rafs.set(id, cb);
+        return id;
+      },
+      cancelRaf: (id) => {
+        rafs.delete(id);
+      },
+      scheduleTimer: (cb, ms) => {
+        const id = nextId++;
+        timers.set(id, { at: clock + ms, cb });
+        return id;
+      },
+      cancelTimer: (id) => {
+        timers.delete(id);
+      },
+      onFrame: (ts, forced) => {
+        onFrameCalls++;
+        const due = pacer.shouldDraw(ts, false);
+        if (!forced && !due) {
+          rejectedByPacer++;
+          return { state: 'idle', intervalMs: pacer.targetIntervalMs(ts, false) };
+        }
+        drawn++;
+        return { state: 'idle', intervalMs: pacer.targetIntervalMs(ts, false) };
+      },
+    });
+
+    const fireRaf = (ts: number): void => {
+      clock = ts;
+      const entries = [...rafs.entries()];
+      rafs.clear();
+      for (const [, cb] of entries) cb(ts);
+    };
+    const fireTimers = (ts: number): void => {
+      clock = ts;
+      for (const [id, t] of [...timers.entries()]) {
+        if (t.at <= ts) {
+          timers.delete(id);
+          t.cb();
+        }
+      }
+    };
+
+    // Start in idle at t = 2000 (lastDraw becomes 2000, nextDue = 2066.67)
+    pacer.reset(0);
+    pacer.idleNow(2000);
+    sched.start();
+    fireRaf(2000);
+    expect(drawn).toBe(1);
+    expect(timers.size).toBe(1);
+
+    // Timer wakes at t = 2061 (61ms = 91.5% of 66.67ms — inside the old 0.12 vs 0.08 double-gate band).
+    // With tightened 0.08 tolerance, armRaf defers without invoking onFrame (no pacer reject beat).
+    onFrameCalls = 0;
+    rejectedByPacer = 0;
+    fireTimers(2061);
+    expect(rafs.size).toBe(1);
+    fireRaf(2061);
+    expect(onFrameCalls).toBe(0);
+    expect(rejectedByPacer).toBe(0);
+    expect(rafs.size).toBe(1);
+
+    // Next vsync at t = 2066.67 passes both armRaf and pacer.shouldDraw cleanly.
+    fireRaf(2000 + 1000 / 15);
+    expect(onFrameCalls).toBe(1);
+    expect(rejectedByPacer).toBe(0);
+    expect(drawn).toBe(2);
   });
 });
 
