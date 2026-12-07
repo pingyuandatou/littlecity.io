@@ -36,7 +36,6 @@ import { raidsOf } from '@/life/raid/raids';
 import { applyCalendar } from '@/life/season';
 import { createSignals, type TownSignals } from '@/life/signals';
 import { createTownView, type CameraPose } from '@/render/index';
-import type { TownView } from '@/render/api';
 import { columnTops, fitTops } from '@/render/camera';
 import {
   createFramePacer,
@@ -49,9 +48,8 @@ import {
   type LoopScheduler,
   type LoopState,
   type PowerMode,
-  type PowerProfile,
 } from '@/render/power';
-import { createGovernor, deviceLevel, startLevel, type Governor } from '@/render/quality';
+import { createGovernor, deviceLevel, isSoftwareGpu, startLevel, type Governor } from '@/render/quality';
 import { resumeSharedAudio, suspendSharedAudio } from '@/life/sound/context';
 import { MUSIC_VOLUME_DEFAULT, MUSIC_VOLUME_EVENT, MUSIC_VOLUME_KEY, readVolume } from '@/life/sound/volume';
 import { createPace } from './pace';
@@ -162,25 +160,6 @@ const fpsParam = Number(params.get('fps'));
 const fpsOverride = params.has('fps') && Number.isFinite(fpsParam) && fpsParam > 0 ? fpsParam : null;
 const phone = isPhone();
 let currentPowerProfile = powerProfile(powerMode, phone);
-type ExtendedTownView = TownView & {
-  isCameraMoving?(): boolean;
-  isInteractiveDown?(): boolean;
-  setPower?(profile: PowerProfile, opts?: { skipApply?: boolean }): void;
-};
-type ExtendedGovernor = Governor & {
-  readonly stable?: boolean;
-  skipFrames?(n: number): void;
-  setInteractiveDown?(active: boolean): void;
-  softenLockout?(): void;
-};
-type CreateGovernorFn = (
-  levels: number,
-  start?: number,
-  rough?: (level: number) => boolean,
-  opts?: { software?: boolean },
-) => ExtendedGovernor;
-const SOFTWARE_GPU = /swiftshader|llvmpipe|softpipe|basic render|software/i;
-
 const pacer = createFramePacer(currentPowerProfile, fpsOverride);
 let scheduler: LoopScheduler | null = null;
 let singleWakePending = false;
@@ -203,7 +182,6 @@ const view = createTownView(canvas, {
   ...(drawParam === 'packed' || drawParam === 'plain' ? { packed: drawParam === 'packed' } : {}),
   power: currentPowerProfile,
 });
-const viewExt = view as ExtendedTownView;
 let signals: TownSignals = createSignals(start.world.seed);
 applyCalendar(signals, params.get('season') ?? scn?.season, params.get('weather') ?? scn?.weather, params.get('settle') === '1' || (scn !== undefined && (scn.season !== undefined || scn.weather !== undefined)));
 let life: LifeRuntime = createLife(view.stage, signals);
@@ -572,12 +550,12 @@ const QUALITY_KEY = 'lc:quality.2';
 let qualities: { pixelRatio: number; superSample: number; halfInk: boolean; rough?: true }[] = [];
 /** Levels differ by power mode and screen: a level is remembered for this mode and pixel ratio. */
 let qualityScreen = '';
-let governor: ExtendedGovernor | null = null;
-let persistedLevel = -1;
+let governor: Governor | null = null;
+let lastPersistedLevel = -1;
 
 function rememberLevel(level: number): void {
-  if (persistedLevel === level) return;
-  persistedLevel = level;
+  if (lastPersistedLevel === level) return;
+  lastPersistedLevel = level;
   try {
     storage()?.setItem(QUALITY_KEY, `${qualityScreen}:${level}`);
   } catch {
@@ -594,7 +572,7 @@ function setupQuality(useRemembered: boolean, forceApply = false): void {
     view.setQuality?.(pinned);
     setLifeLow(qualities[pinned]?.rough === true);
     governor = null;
-    persistedLevel = pinned;
+    lastPersistedLevel = pinned;
     return;
   }
   const governed = levelCount > 1 && (qualityParam === 'auto' || (qualityParam === null && !automated));
@@ -613,10 +591,10 @@ function setupQuality(useRemembered: boolean, forceApply = false): void {
   }
   if (forceApply || firstLevel > 0) view.setQuality?.(firstLevel);
   setLifeLow(qualities[firstLevel]?.rough === true);
-  persistedLevel = firstLevel;
+  lastPersistedLevel = firstLevel;
   governor = governed
-    ? (createGovernor as CreateGovernorFn)(levelCount, firstLevel, (i) => qualities[i]?.rough === true, {
-        software: SOFTWARE_GPU.test(gpu),
+    ? createGovernor(levelCount, firstLevel, (i) => qualities[i]?.rough === true, {
+        software: isSoftwareGpu(gpu),
       })
     : null;
 }
@@ -630,7 +608,7 @@ function setPowerMode(next: PowerMode): void {
     // Storage full or refused: the choice lasts until the page closes.
   }
   currentPowerProfile = powerProfile(next, phone);
-  viewExt.setPower?.(currentPowerProfile, { skipApply: true });
+  view.setPower?.(currentPowerProfile, { skipApply: true });
   pacer.setProfile(currentPowerProfile);
   busyFrames = BUSY_FRAMES;
   setupQuality(false, true);
@@ -663,7 +641,7 @@ function suspendSleepAudio(now: number): void {
 
 function resumeSleepAudio(now: number): void {
   if (sleepStartedAt !== -Infinity) {
-    if (now - sleepStartedAt >= 60_000) governor?.softenLockout?.();
+    if (now - sleepStartedAt >= 60_000) governor?.softenLockout();
     sleepStartedAt = -Infinity;
   }
   resumeSharedAudio();
@@ -723,7 +701,7 @@ function frame(now: number, forced: boolean): FrameScheduleDecision {
     cam.target[0] !== lastCamTx ||
     cam.target[1] !== lastCamTy ||
     cam.target[2] !== lastCamTz;
-  const moving = camMoved || (viewExt.isCameraMoving?.() ?? false) || (ui?.fly.moving ?? false);
+  const moving = camMoved || view.isCameraMoving() || (ui?.fly.moving ?? false);
   const active =
     moving ||
     (ui?.growth.active ?? false) ||
@@ -750,12 +728,11 @@ function frame(now: number, forced: boolean): FrameScheduleDecision {
   singleWakePending = false;
 
   if (wantState === 'active' && prevLoopState !== 'active') {
-    governor?.skipFrames?.(2);
+    governor?.skipFrames(2);
   }
   if (loopScheduler.wokeFromSleep && now - last > 200) {
     // Returning from 0 Hz deep-sleep or hidden tab: reset frame baseline so dt/governor stay clean.
     last = now;
-    if (!governor?.skipFrames) busyFrames = Math.max(busyFrames, 2);
   }
 
   lastCamYaw = cam.yaw;
@@ -773,7 +750,7 @@ function frame(now: number, forced: boolean): FrameScheduleDecision {
   if (governor) {
     // Keep governor thresholds aligned with intentional frame pacing so 15/12fps idle never downgrades quality.
     governor.setTargetFrameMs?.(pacer.targetIntervalMs(now, pacedActive));
-    governor.setInteractiveDown?.(viewExt.isInteractiveDown?.() ?? false);
+    governor.setInteractiveDown(view.isInteractiveDown());
     // A frame that built some of what mischief left waiting is judged without that work (a few ms, held to a
     // budget): it was left out altogether, and a fire lasts minutes, every frame of it with rebuilds waiting,
     // so a view too sharp to draw all those flames and ruins stayed too sharp until the fire was out.
@@ -782,7 +759,7 @@ function frame(now: number, forced: boolean): FrameScheduleDecision {
       view.setQuality?.(next);
       setLifeLow(qualities[next]?.rough === true);
     }
-    if (governor.stable !== false) rememberLevel(governor.level);
+    if (governor.stable && governor.level !== lastPersistedLevel) rememberLevel(governor.level);
   }
   townWork = 0;
   if (busyFrames > 0) busyFrames--;
@@ -842,7 +819,7 @@ function frame(now: number, forced: boolean): FrameScheduleDecision {
     if (v) (statsStrip ??= createStatsStrip(ui.el)).show(v);
   }
   const postActive =
-    (viewExt.isCameraMoving?.() ?? false) ||
+    view.isCameraMoving() ||
     (ui?.fly.moving ?? false) ||
     (ui?.growth.active ?? false) ||
     (ui?.pendingVisual ?? false) ||
