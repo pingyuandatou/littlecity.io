@@ -118,13 +118,18 @@ const SOFTWARE = /swiftshader|llvmpipe|softpipe|basic render|software/i;
 /** Chips that were never going to draw a screen at four times its pixels: old or cheap, by their family names. */
 const WEAK = /intel.*\bu?hd graphics|intel.*\bgma\b|mali-(4|t|g31|g5[127]\b|g68)|adreno[^0-9]*([2-5]\d\d|6[01]\d)\b|powervr|videocore|radeon.*\br[2-5]\b/i;
 
+/** True when the reported WebGL renderer is a CPU software rasterizer. */
+export function isSoftwareGpu(gpu: string): boolean {
+  return SOFTWARE.test(gpu);
+}
+
 /**
  * The level to start at for what the device says of itself. Only a start: the governor goes down or up
  * from there. A guess too low costs a strong device ten seconds of a little less sharpness; a guess too
  * high costs a weak one its first impression.
  */
 export function deviceLevel(levels: readonly Quality[], device: Device): number {
-  if (SOFTWARE.test(device.gpu)) return levels.length - 1;
+  if (isSoftwareGpu(device.gpu)) return levels.length - 1;
   if (!WEAK.test(device.gpu) && !(device.memory !== undefined && device.memory <= 2)) return 0;
   const at = levels.findIndex((q) => q.superSample === 1 && q.pixelRatio <= 2);
   return Math.max(0, at);
@@ -159,6 +164,11 @@ export const GOVERNOR = {
   worthLong: 0.5,
   /** The device's own pace (found by going down for nothing) holds while the median is within this much of it. */
   ownPace: 1.2,
+  /**
+   * The same, for a pace found at the bottom after a stall (see the governor): a level above is free only
+   * this close to it, every level judged against that same pace, so small costs do not add up on the way up.
+   */
+  probePace: 1.05,
   /** A window is judged on at least this many frames, however long they take. */
   fewest: 5,
   /** Frames in which the page itself was busy are judged only when there are no others, and only as hopeless: longer than this, its own work taken off. */
@@ -178,9 +188,16 @@ export const GOVERNOR = {
   waitForMotion: 3000,
 } as const;
 
+export interface GovernorOptions {
+  /** Known software renderer (e.g. SwiftShader, llvmpipe): stay pinned at bottom without upward probes. */
+  software?: boolean;
+}
+
 export interface Governor {
   /** The level now (an index into the levels, 0 the sharpest). */
   readonly level: number;
+  /** True only when no transition, attempt, stall recovery, probe, or active trial is in flight (safe to persist). */
+  readonly stable: boolean;
   /**
    * One frame: the gap since the last (milliseconds) and whether the picture is moving now. `busy`:
    * the page was working in that gap (an edit resolved, the town rebuilt), so a long gap says nothing
@@ -193,14 +210,33 @@ export interface Governor {
    * Sets the pacer's intentional target frame interval in milliseconds (0 = 60Hz baseline).
    * When > 17 ms (e.g. 30fps or 20fps power-saving), slow/fast thresholds scale relative to the
    * target so intentional frame pacing is never misjudged as GPU lag.
+   * When >= 45 ms (12–15Hz idle), pauses the governor completely without flushing the active window.
    */
   setTargetFrameMs?(ms: number): void;
+  /** Ignores the next `n` active frame calls (returns `null` without recording gaps or advancing `clock`). */
+  skipFrames(n: number): void;
+  /** Tracks interactive DPR downscaling: suppresses `fastRun` promotions while active and skips 2 boundary frames on toggle. */
+  setInteractiveDown(active: boolean): void;
+  /** If locked out (`noUpUntil === Infinity`), resets lockout and `own` so a cooled device can retry sharpness. */
+  softenLockout(): void;
 }
 
-export function createGovernor(levels: number, start = 0, rough: (level: number) => boolean = () => false): Governor {
+export function createGovernor(
+  levels: number,
+  start = 0,
+  rough: (level: number) => boolean = () => false,
+  opts?: GovernorOptions,
+): Governor {
+  const software = opts?.software === true;
+  const IDLE_TARGET_MS = 45;
+  const eff = (x: number): number => (x > 17 ? x : 16.67);
+
   let level = Math.max(0, Math.min(levels - 1, start));
   let clock = 0;
   let targetFrameMs = 0;
+  let lastActiveTargetMs = 0;
+  let skipCount = 0;
+  let interactiveDown = false;
   let quietUntil = GOVERNOR.settle;
   let gaps: number[] = [];
   /** The frames the page was busy in, its own work taken off. */
@@ -219,11 +255,17 @@ export function createGovernor(levels: number, start = 0, rough: (level: number)
   /** Going down: from which level, and how long and how uneven the frames were there. */
   let attempt: { from: number; median: number; long: number } | null = null;
   /** Going down was for nothing: the pace (median frame, share of long ones) that is this device's own. */
-  let own: { median: number; long: number } | null = null;
+  let own: { median: number; long: number; probe?: true } | null = null;
   /** Where an attempt that did help came from: tried again in one step once frames are fast (a stall that passed). */
   let before: number | null = null;
+  /**
+   * The window that last sent it down, until it is looked into: its median frame, and whether it was a level
+   * up that failed. A stall's (longer than `crawl`) is no measure of the levels it went past; nor is a level
+   * up that failed no slower than the level below turns out to be (it failed in a stall that had not passed).
+   */
+  let downFrom: { median: number; trial: boolean } | null = null;
   /** It started below its sharpest, on somebody's word (last time's, or the device's): not yet known to be needed. */
-  let untested = start > 0;
+  let untested = start > 0 && !software;
 
   const thresholds = () => {
     if (targetFrameMs <= 17) {
@@ -236,47 +278,61 @@ export function createGovernor(levels: number, start = 0, rough: (level: number)
         roughAt: GOVERNOR.roughAt,
         crawl: GOVERNOR.crawl,
         stall: GOVERNOR.stall,
+        busySlow: GOVERNOR.busySlow,
+        pause: GOVERNOR.pause,
       };
     }
+    const base = targetFrameMs;
     return {
-      slowMedian: Math.max(GOVERNOR.slowMedian, targetFrameMs * 1.25),
-      verySlow: Math.max(GOVERNOR.verySlow, targetFrameMs * 1.6),
-      longFrame: Math.max(GOVERNOR.longFrame, targetFrameMs * 1.8),
-      fastMedian: Math.max(GOVERNOR.fastMedian, targetFrameMs * 1.08),
-      fastP90: Math.max(GOVERNOR.fastP90, targetFrameMs * 1.18),
-      roughAt: Math.max(GOVERNOR.roughAt, targetFrameMs * 2.0),
-      crawl: Math.max(GOVERNOR.crawl, targetFrameMs * 2.5),
-      stall: Math.max(GOVERNOR.stall, targetFrameMs * 4.0),
+      slowMedian: Math.max(GOVERNOR.slowMedian, base * 1.25),
+      verySlow: Math.max(GOVERNOR.verySlow, base * 1.6),
+      longFrame: Math.max(GOVERNOR.longFrame, base * 1.8),
+      fastMedian: Math.max(GOVERNOR.fastMedian, base * 1.08),
+      fastP90: Math.max(GOVERNOR.fastP90, base * 1.18),
+      roughAt: Math.max(GOVERNOR.roughAt, base * 2.0),
+      crawl: Math.max(GOVERNOR.crawl, base * 2.5),
+      stall: Math.max(GOVERNOR.stall, base * 4.0),
+      busySlow: Math.max(GOVERNOR.busySlow, base * 2),
+      pause: Math.max(GOVERNOR.pause, base * 3),
     };
   };
 
   const medianOf = (xs: readonly number[]): number => [...xs].sort((a, b) => a - b)[xs.length >> 1] ?? 0;
-  type Verdict = { verdict: 'slow' | 'fast' | 'ok'; median: number; long: number };
-  /** What the window says, its median frame and its share of long ones. */
+  type Verdict = { verdict: 'slow' | 'fast' | 'ok'; median: number; p90: number; long: number; targetFast: boolean };
+  /** What the window says, its median frame, 90th percentile, and its share of long ones. */
   const judge = (): Verdict => {
-    const ok: Verdict = { verdict: 'ok', median: 0, long: 0 };
+    const th = thresholds();
+    const ok: Verdict = { verdict: 'ok', median: 0, p90: 0, long: 0, targetFast: false };
     if (gaps.length < GOVERNOR.fewest) {
       // Not one quiet frame to go by: a device so slow that the last edit's work is always in the last
       // few frames. What the page did itself is known, and taken off; the rest is drawing.
       const median = medianOf(busyGaps);
-      return busyGaps.length >= GOVERNOR.fewest && median > GOVERNOR.busySlow ? { verdict: 'slow', median, long: 0 } : ok;
+      return busyGaps.length >= GOVERNOR.fewest && median > th.busySlow
+        ? { verdict: 'slow', median, p90: 0, long: 0, targetFast: false }
+        : ok;
     }
     // A pause now and then is a pause. Every other frame longer than one is a page that cannot keep up.
-    const pauses = gaps.filter((g) => g > GOVERNOR.pause).length;
-    const s = (pauses * 2 >= gaps.length ? [...gaps] : gaps.filter((g) => g <= GOVERNOR.pause)).sort((a, b) => a - b);
+    const pauses = gaps.filter((g) => g > th.pause).length;
+    const s = (pauses * 2 >= gaps.length ? [...gaps] : gaps.filter((g) => g <= th.pause)).sort((a, b) => a - b);
     if (s.length < GOVERNOR.fewest) return ok;
     const median = s[s.length >> 1]!;
     const p90 = s[Math.floor(s.length * 0.9)]!;
-    const th = thresholds();
-    if (own && median <= own.median * GOVERNOR.ownPace) {
+    // Floor the long-frame reference at 16.67 ms (60 Hz) so 16.7 ms frames on 120 Hz ProMotion displays
+    // are never treated as slow judder that sacrifices sharpness to chase 120 fps.
+    const longAt = Math.min(th.longFrame, Math.max(16.67, median) * GOVERNOR.longRatio);
+    const targetLong = s.filter((g) => g > longAt).length / s.length;
+    const targetFast = median > 0 && median <= th.fastMedian && p90 <= th.fastP90 && targetLong <= GOVERNOR.fastShare;
+    if (own && median <= own.median * (own.probe ? GOVERNOR.probePace : GOVERNOR.ownPace)) {
       // This device's own pace: no slower than it is anyway, and nothing to be had by going down.
-      const long = s.filter((g) => g > own!.median * GOVERNOR.longRatio).length / s.length;
-      if (long <= Math.max(GOVERNOR.slowShare, own.long * 1.5)) return { verdict: 'fast', median, long };
+      const ownLong = s.filter((g) => g > own!.median * GOVERNOR.longRatio).length / s.length;
+      if (ownLong <= Math.max(GOVERNOR.slowShare, own.long * 1.5)) {
+        return { verdict: 'fast', median, p90, long: ownLong, targetFast };
+      }
     }
-    const longAt = Math.min(th.longFrame, median * GOVERNOR.longRatio);
-    const long = s.filter((g) => g > longAt).length / s.length;
-    if (median > th.slowMedian || long >= GOVERNOR.slowShare) return { verdict: 'slow', median, long };
-    return { verdict: median <= th.fastMedian && p90 <= th.fastP90 && long <= GOVERNOR.fastShare ? 'fast' : 'ok', median, long };
+    if (median > th.slowMedian || targetLong >= GOVERNOR.slowShare) {
+      return { verdict: 'slow', median, p90, long: targetLong, targetFast: false };
+    }
+    return { verdict: targetFast ? 'fast' : 'ok', median, p90, long: targetLong, targetFast };
   };
   /** The level to step down to from a window whose median frame was this long (the level now: nowhere to go). */
   const below = (median: number): number => {
@@ -284,6 +340,27 @@ export function createGovernor(levels: number, start = 0, rough: (level: number)
     let to = median > th.stall ? levels - 1 : Math.min(levels - 1, level + (median > th.crawl ? 2 : 1));
     if (median <= th.roughAt) while (to > level && rough(to)) to--;
     return to;
+  };
+  /**
+   * Sent down by a stall (the town loading, a lot happening at once) and well faster since, or by a level up
+   * that failed no slower than here: the levels in between are not known to cost anything. A stall passes
+   * by itself, and a device never fast never looks up again (an Intel UHD 600 laptop, 2026-12-06: its
+   * roughest level for every hour it played, no faster there than at the levels above). This pace is the
+   * device's own; one level up, to see what it costs. A level that costs nothing is judged fast against it
+   * and the climb goes on, a level at a time; one that costs is a trial that fails, and back down to stay.
+   */
+  const lookUp = (v: Verdict): void => {
+    if (software || interactiveDown || level === 0 || !downFrom || own?.probe || (trial && clock <= trial.until)) return;
+    const th = thresholds();
+    const unproven = downFrom.trial
+      ? clock >= noUpUntil && downFrom.median * GOVERNOR.worth <= v.median
+      : downFrom.median > th.crawl && v.median <= downFrom.median * GOVERNOR.worth;
+    if (!unproven) return;
+    untested = false;
+    own = { median: v.median, long: v.long, probe: true };
+    pending = { to: level - 1, since: clock, up: true };
+    downFrom = null;
+    slowRun = 0;
   };
   const helped = (v: Verdict): boolean => {
     if (!attempt) return true;
@@ -297,18 +374,65 @@ export function createGovernor(levels: number, start = 0, rough: (level: number)
     get level() {
       return level;
     },
+    get stable() {
+      return !pending && !attempt && !downFrom && !own?.probe && !(trial && clock <= trial.until);
+    },
     setTargetFrameMs(ms: number) {
       const next = Number.isFinite(ms) && ms > 0 ? ms : 0;
-      const eff = (x: number): number => (x > 17 ? x : 16.67);
-      if (Math.abs(eff(next) - eff(targetFrameMs)) > 1) {
-        // Flush partial window when target cadence changes so mixed-cadence frames are not judged together.
+      const wasIdle = targetFrameMs >= IDLE_TARGET_MS;
+      const isIdle = next >= IDLE_TARGET_MS;
+      if (isIdle) {
+        // Active -> idle (or idle -> idle): pause without flushing accumulated active window or state.
+        targetFrameMs = next;
+        return;
+      }
+      const sameActive = Math.abs(eff(next) - eff(lastActiveTargetMs)) <= 1;
+      if (wasIdle && sameActive) {
+        // Idle -> same active cadence: resume accumulated window and skip boundary wake frames.
+        skipCount = Math.max(skipCount, 2);
+      } else if (!sameActive) {
+        // Different active cadence (e.g. 60Hz <-> 30Hz): flush window and reset cadence-scoped state.
         gaps = [];
         busyGaps = [];
         windowStart = clock;
+        own = null;
+        downFrom = null;
+        attempt = null;
+        trial = null;
+        before = null;
+        pending = null;
+        noUpUntil = 0;
+        nextBackoff = GOVERNOR.backoff;
+        slowRun = 0;
+        fastRun = 0;
+        rose = false;
+        if (wasIdle) skipCount = Math.max(skipCount, 2);
       }
+      lastActiveTargetMs = next;
       targetFrameMs = next;
     },
+    skipFrames(n: number) {
+      if (Number.isFinite(n) && n > 0) skipCount = Math.max(skipCount, Math.floor(n));
+    },
+    setInteractiveDown(active: boolean) {
+      const next = Boolean(active);
+      if (next === interactiveDown) return;
+      interactiveDown = next;
+      skipCount = Math.max(skipCount, 2);
+    },
+    softenLockout() {
+      if (noUpUntil === Infinity) {
+        noUpUntil = clock;
+        own = null;
+        downFrom = null;
+      }
+    },
     frame(gapMs, moving, busy = false, work = 0) {
+      if (targetFrameMs >= IDLE_TARGET_MS) return null;
+      if (skipCount > 0) {
+        skipCount--;
+        return null;
+      }
       clock += Math.min(gapMs, GOVERNOR.window / 2);
       if (pending) {
         if (moving || pending.now || clock - pending.since >= GOVERNOR.waitForMotion) {
@@ -317,6 +441,7 @@ export function createGovernor(levels: number, start = 0, rough: (level: number)
           rose = up;
           pending = null;
           level = to;
+          if (level === 0) downFrom = null;
           quietUntil = clock + GOVERNOR.settle;
           gaps = [];
           busyGaps = [];
@@ -351,10 +476,18 @@ export function createGovernor(levels: number, start = 0, rough: (level: number)
           // The level up was too much: back, and wait longer before the next try.
           pending = { to: trial.from, since: clock, up: false };
           trial = null;
+          slowRun = 0;
+          if (own?.probe) {
+            // Looking up from a stall found what the level above costs: the climb is over (the pace it found
+            // still holds below, so not down again for nothing), until frames are well faster than that pace.
+            downFrom = null;
+            noUpUntil = Infinity;
+            return null;
+          }
+          downFrom = { median, trial: true };
           own = null;
           noUpUntil = clock + nextBackoff;
           nextBackoff *= 2;
-          slowRun = 0;
           return null;
         }
         const to = below(median);
@@ -364,6 +497,7 @@ export function createGovernor(levels: number, start = 0, rough: (level: number)
         if (to > level) {
           untested = false;
           attempt ??= { from: level, median, long: v.long };
+          downFrom = { median, trial: false };
           pending = { to, since: clock, up: false, now: median > th.crawl };
           slowRun = 0;
           // A level it had come back up to, that kept up for a while and no longer does (a level at
@@ -376,37 +510,51 @@ export function createGovernor(levels: number, start = 0, rough: (level: number)
           // The bottom, and still slow. Was it worth it?
           if (!helped(v)) {
             own = { median: Math.max(median, attempt.median), long: Math.max(v.long, attempt.long) };
+            downFrom = null;
             if (attempt.from < level) pending = { to: attempt.from, since: clock, up: true };
           }
           attempt = null;
           slowRun = 0;
         } else if (untested) {
-          untested = false;
-          // Started at the bottom (remembered, or what the device says it is) and slow there: no telling
-          // yet whether the sharpness has anything to do with it. Up, to see.
-          own = { median, long: v.long };
+          if (median > th.crawl) {
+            // Startup stall at a remembered/guessed bottom: don't lock own to the stall pace;
+            // record downFrom so once the stall passes, lookUp can probe upward.
+            if (!downFrom || median > downFrom.median) downFrom = { median, trial: false };
+          } else {
+            untested = false;
+            // Started at the bottom (remembered, or what the device says it is) and slow there: no telling
+            // yet whether the sharpness has anything to do with it. Up, to see.
+            own = { median, long: v.long };
+          }
           slowRun = 0;
         }
+        if (!pending && median > 0) lookUp(v);
         return null;
       }
-      // (A pace that was the device's own, and is left well behind: a cap lifted.)
-      if (own && median > 0 && median < own.median * 0.7) own = null;
+      // (A pace that was the device's own, and is left well behind or reaches steady target cadence: a cap lifted.)
+      if (own && median > 0 && (median < own.median * 0.7 || (own.median > th.fastMedian && v.targetFast))) {
+        own = null;
+        downFrom = null;
+        if (noUpUntil === Infinity) noUpUntil = clock;
+      }
       if (attempt && verdict !== 'ok') {
         if (median > 0 && level > attempt.from && attempt.median > th.crawl) before = attempt.from;
         attempt = null;
       }
       slowRun = 0;
       if (trial && clock > trial.until) trial = null;
+      // Neither slow nor fast (40 to 60 a second), after a stall: perhaps sharper for the same.
+      if (verdict === 'ok' && median > 0) lookUp(v);
       if (verdict === 'fast') {
-        // Low-frequency idle pacing (12-15 Hz) proves nothing about active 60 Hz GPU headroom;
-        // only promote quality based on active-rate windows.
-        if (targetFrameMs >= 45) return null;
-        fastRun++;
-        if (fastRun >= GOVERNOR.fastWindows && level > 0 && clock >= noUpUntil) {
-          // After a stall: back to where it was, in one step. (Too much after all: the trial says so.)
-          pending = { to: before !== null && before < level ? before : level - 1, since: clock, up: true };
-          before = null;
-          fastRun = 0;
+        if (!interactiveDown) {
+          fastRun++;
+          if (fastRun >= GOVERNOR.fastWindows && level > 0 && clock >= noUpUntil) {
+            // After a stall: back to where it was, in one step. (Too much after all: the trial says so.)
+            pending = { to: before !== null && before < level ? before : level - 1, since: clock, up: true };
+            before = null;
+            downFrom = null;
+            fastRun = 0;
+          }
         }
       } else fastRun = 0;
       return null;

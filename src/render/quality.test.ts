@@ -1,7 +1,7 @@
 // The quality levels and the governor that steps through them (src/render/quality.ts).
 
 import { describe, expect, test } from 'vitest';
-import { createGovernor, deviceLevel, GOVERNOR, qualityLevels, startLevel } from './quality';
+import { createGovernor, deviceLevel, GOVERNOR, isSoftwareGpu, qualityLevels, startLevel } from './quality';
 
 describe('levels', () => {
   test('sharpest first: super-sampling goes first, then the pixel ratio toward 2, the half-resolution ink last', () => {
@@ -120,15 +120,22 @@ describe('the governor', () => {
     expect(g.level).toBe(1);
   });
 
-  test('the same on a 120 Hz screen: half the frames taking two refreshes is slow', () => {
-    const g = createGovernor(4);
-    let n = 0;
-    for (let t = 0; t < 12_000; ) {
-      const gap = g.level === 0 && n++ % 5 >= 3 ? 16.7 : 8.3;
+  test('on a 120 Hz screen, 60 fps frames (16.7 ms) stay sharp while >60 fps misses (33.3 ms) still step down', () => {
+    const keepSharp = createGovernor(4);
+    for (let t = 0, n = 0; t < 12_000; ) {
+      const gap = n++ % 5 >= 3 ? 16.7 : 8.3;
       t += gap;
-      g.frame(gap, true);
+      keepSharp.frame(gap, true);
     }
-    expect(g.level).toBe(1);
+    expect(keepSharp.level).toBe(0);
+
+    const dropSlow = createGovernor(4);
+    for (let t = 0, n = 0; t < 12_000; ) {
+      const gap = dropSlow.level === 0 && n++ % 5 >= 3 ? 33.3 : 8.3;
+      t += gap;
+      dropSlow.frame(gap, true);
+    }
+    expect(dropSlow.level).toBe(1);
   });
 
   test('a steady 60 on a 120 Hz screen is left alone', () => {
@@ -285,6 +292,38 @@ describe('a frame rate that has nothing to do with the drawing', () => {
     }
   });
 
+  test('a stall as the page starts, then slow at every level alike (a weak laptop): not left rough for the rest of the visit', () => {
+    // Found 2026-12-06 in the live numbers: an Intel UHD 600 laptop at its roughest level for every hour it
+    // played, 19 a second, as fast as it was at the levels above. A few seconds of stall (the town loading and
+    // growing) sent it straight down; the stall passed by itself, so going down seemed to have helped, and a
+    // device never fast never looked up again.
+    for (const [after, stall] of [[50, 200], [33.3, 200], [45, 120]] as const) {
+      for (const start of [0, 2]) {
+        const r = play(1, (_l, t) => (t < 8000 ? stall : after), 300, start);
+        expect(r.settled, `${after} ms after ${stall} ms, from ${start}: ${JSON.stringify(r.path)}`).toBe(0);
+      }
+    }
+    // Every other frame two refreshes, at every level: as before.
+    expect(play(1, (_l, t, n) => (t < 8000 ? 200 : n % 2 ? 66.7 : 33.3), 300, 2).settled).toBe(0);
+    // A stall long enough to still be on when it first looks up (a town growing by itself for 20 s).
+    for (const start of [0, 2]) expect(play(1, (_l, t) => (t < 20_000 ? 120 : 50), 300, start).settled, `from ${start}`).toBe(0);
+    // Neither slow nor fast after it (50 a second): not rough either.
+    for (const start of [0, 2]) expect(play(1, (_l, t) => (t < 8000 ? 200 : 20), 300, start).settled, `from ${start}`).toBe(0);
+  });
+
+  test('a stall as the page starts, then a little faster at each level down: the climb stops where a level costs', () => {
+    // At 60 Hz the third level up costs a whole refresh (67 ms against 50): it settles one below it.
+    const r = play(1, (l, t) => (t < 8000 ? 200 : Math.ceil((45 + 4 * (5 - l)) / 16.67) * 16.67), 300, 0);
+    expect(r.settled).toBe(4);
+    expect(r.path.filter((c) => c.at > 60_000), JSON.stringify(r.path)).toEqual([]);
+  });
+
+  test('a stall as the page starts on a device that does need its rough level: it looks up once, and keeps it', () => {
+    const r = play(1, (l, t) => (t < 8000 ? 200 : 160 - 18 * l), 600, 2);
+    expect(r.settled).toBe(5);
+    expect(r.path.filter((c) => c.at > 8000).length, JSON.stringify(r.path)).toBeLessThanOrEqual(2);
+  });
+
   test('two refreshes a frame until the third level (the screen rounds a frame up): it still finds it', () => {
     expect(play(1, (l) => (l < 2 ? 33.3 : 16.7), 300).settled).toBe(2);
   });
@@ -411,5 +450,445 @@ describe('power-aware levels and governor', () => {
       g.frame(idleGap, false);
     }
     expect(g.level).toBe(2);
+  });
+});
+
+describe('unified governor invariants (I1-I6)', () => {
+  test('isSoftwareGpu identifies software rasterizers and ignores hardware GPUs', () => {
+    expect(isSoftwareGpu('Google SwiftShader')).toBe(true);
+    expect(isSoftwareGpu('llvmpipe (LLVM 15.0.7, 256 bits)')).toBe(true);
+    expect(isSoftwareGpu('Microsoft Basic Render Driver')).toBe(true);
+    expect(isSoftwareGpu('ANGLE (Apple, ANGLE Metal Renderer: Apple M2)')).toBe(false);
+    expect(isSoftwareGpu('')).toBe(false);
+  });
+
+  test('1. idle freeze prevents lookUp and own poisoning across 15Hz jitter', () => {
+    const levels = qualityLevels(1);
+    const g = createGovernor(levels.length, 0, (i) => levels[i]!.rough === true);
+    // Startup stall drops level to bottom
+    for (let t = 0; t < 8000; t += 200) g.frame(200, true);
+    const droppedLevel = g.level;
+    expect(droppedLevel).toBe(levels.length - 1);
+
+    // Enter 15Hz idle with jittery 75-85ms gaps for 30s: governor must remain completely frozen
+    g.setTargetFrameMs?.(1000 / 15);
+    for (let i = 0, t = 0; t < 30_000; i++) {
+      const gap = 75 + (i % 3) * 5;
+      t += gap;
+      expect(g.frame(gap, false)).toBeNull();
+    }
+    expect(g.level).toBe(droppedLevel);
+
+    // Return to 60Hz active while still genuinely lagging at 60ms (bottom) and 120ms (above):
+    // must NOT treat 60ms as 'fast' against a poisoned 75ms idle own.median.
+    g.setTargetFrameMs?.(1000 / 60);
+    const changes: number[] = [];
+    for (let t = 0; t < 60_000; ) {
+      const gap = g.level === droppedLevel ? 60 : 120;
+      t += gap;
+      const to = g.frame(gap, true);
+      if (to !== null) changes.push(to);
+    }
+    // At most one legitimate post-stall lookUp probe that immediately fails and locks at bottom
+    expect(g.level).toBe(droppedLevel);
+    expect(changes.filter((l) => l < droppedLevel).length).toBeLessThanOrEqual(1);
+  });
+
+  test('2. active window survives 1.2s active / 3s idle bursts (step-down and weak-stall climb)', () => {
+    // Part A: thermal/GPU slowness at level 0 (33ms) vs level 1 (16.7ms) caught within ~15s wall-clock
+    {
+      const levels = qualityLevels(2, { maxPixelRatio: 2, allowSuperSample: false });
+      const g = createGovernor(levels.length, 0, (i) => levels[i]!.rough === true);
+      let wall = 0;
+      let steppedAt = Infinity;
+      while (wall < 20_000) {
+        g.setTargetFrameMs?.(1000 / 60);
+        const burstEnd = wall + 1200;
+        let first = true;
+        while (wall < burstEnd) {
+          const gap = first && wall > 0 ? 66.7 : g.level === 0 ? 33 : 16.7;
+          first = false;
+          wall += gap;
+          const to = g.frame(gap, true);
+          if (to === 1 && steppedAt === Infinity) steppedAt = wall;
+        }
+        g.setTargetFrameMs?.(1000 / 15);
+        for (let i = 0; i < 45; i++) {
+          wall += 66.7;
+          g.frame(66.7, false);
+        }
+      }
+      expect(g.level).toBe(1);
+      expect(steppedAt).toBeLessThan(16_000);
+    }
+
+    // Part B: weak-stall UHD 600 (200ms stall then 50ms everywhere) still climbs back to level 0 across bursty play
+    {
+      const levels = qualityLevels(1);
+      const g = createGovernor(levels.length, 0, (i) => levels[i]!.rough === true);
+      let activeElapsed = 0;
+      let wall = 0;
+      while (activeElapsed < 140_000) {
+        g.setTargetFrameMs?.(1000 / 60);
+        const burstEnd = wall + 1200;
+        let first = true;
+        while (wall < burstEnd) {
+          const gap = first && wall > 0 ? 66.7 : activeElapsed < 8000 ? 200 : 50;
+          first = false;
+          wall += gap;
+          activeElapsed += gap;
+          g.frame(gap, true);
+        }
+        g.setTargetFrameMs?.(1000 / 15);
+        for (let i = 0; i < 45; i++) {
+          wall += 66.7;
+          g.frame(66.7, false);
+        }
+      }
+      expect(g.level).toBe(0);
+    }
+  });
+
+  test('3. idle -> active and sleep -> active boundary gaps cause zero false downgrades', () => {
+    const levels = qualityLevels(2, { maxPixelRatio: 2, allowSuperSample: false });
+    const g = createGovernor(levels.length, 0, (i) => levels[i]!.rough === true);
+    const changes: number[] = [];
+    let wall = 0;
+    while (wall < 120_000) {
+      // 15Hz idle for 2s
+      g.setTargetFrameMs?.(1000 / 15);
+      for (let i = 0; i < 30; i++) {
+        wall += 66.7;
+        const to = g.frame(66.7, false);
+        if (to !== null) changes.push(to);
+      }
+      // Wake to 60Hz active: first frame carries the true 66.7ms idle boundary gap
+      g.setTargetFrameMs?.(1000 / 60);
+      wall += 66.7;
+      const wakeTo = g.frame(66.7, true);
+      if (wakeTo !== null) changes.push(wakeTo);
+      for (let i = 0; i < 120; i++) {
+        wall += 16.7;
+        const to = g.frame(16.7, true);
+        if (to !== null) changes.push(to);
+      }
+      // Simulate sleep -> active with explicit skipFrames(2) guarding 0ms + 180ms wake frames
+      g.skipFrames(2);
+      expect(g.frame(0, true)).toBeNull();
+      expect(g.frame(180, true)).toBeNull();
+    }
+    expect(changes).toEqual([]);
+    expect(g.level).toBe(0);
+  });
+
+  test('4. idle preserves active attempt (30fps LPM) and active probe trial', () => {
+    // Part A: 30fps Low Power Mode in Balanced drops 0 -> 1, dips into 15Hz idle for 20s, resumes -> returns to 0
+    {
+      const levels = qualityLevels(2, { maxPixelRatio: 2, allowSuperSample: false });
+      const g = createGovernor(levels.length, 0, (i) => levels[i]!.rough === true);
+      // Run active 33.3ms until it drops from level 0 to level 1
+      for (let t = 0; t < 20_000 && g.level === 0; t += 33.3) g.frame(33.3, true);
+      expect(g.level).toBe(1);
+      // Dip into 15Hz idle for 20s (must not wipe attempt)
+      g.setTargetFrameMs?.(1000 / 15);
+      for (let t = 0; t < 20_000; t += 66.7) g.frame(66.7, false);
+      expect(g.level).toBe(1);
+      // Resume 60Hz active at 33.3ms -> finishes attempt and reverts to level 0
+      g.setTargetFrameMs?.(1000 / 60);
+      for (let t = 0; t < 60_000; t += 33.3) g.frame(33.3, true);
+      expect(g.level).toBe(0);
+    }
+
+    // Part B: active probe trial does not expire during 20s idle
+    {
+      const levels = qualityLevels(1);
+      const g = createGovernor(levels.length, 0, (i) => levels[i]!.rough === true);
+      // Startup stall drops to bottom (level 5)
+      for (let t = 0; t < 8000; t += 200) g.frame(200, true);
+      expect(g.level).toBe(5);
+      // 50ms triggers lookUp probe to level 4
+      for (let t = 0; t < 10_000 && g.level === 5; t += 50) g.frame(50, true);
+      expect(g.level).toBe(4);
+      expect(g.stable).toBe(false);
+      // Dip into 15Hz idle for 20s (> settle + trial = 13.5s)
+      g.setTargetFrameMs?.(1000 / 15);
+      for (let t = 0; t < 20_000; t += 66.7) g.frame(66.7, false);
+      // Resume 60Hz active where level 4 costs 67ms: trial must still be active and fail straight back to 5 with lockout
+      g.setTargetFrameMs?.(1000 / 60);
+      let backTo5 = false;
+      for (let t = 0; t < 8000; t += 67) {
+        const to = g.frame(67, true);
+        if (to === 5) {
+          backTo5 = true;
+          break;
+        }
+      }
+      expect(backTo5).toBe(true);
+      // Verify probe lockout holds at 50ms (no further upward probes)
+      const ups: number[] = [];
+      for (let t = 0; t < 60_000; t += 50) {
+        const to = g.frame(50, true);
+        if (to !== null && to < 5) ups.push(to);
+      }
+      expect(ups).toEqual([]);
+    }
+  });
+
+  test('5. target-floor release unlocks noUpUntil = Infinity on 60Hz and Eco 30fps cool-down', () => {
+    // Part A: 60Hz stall -> 20ms (ok) at levels 3..5 -> lookUp climbs to level 2 which fails at 26ms ->
+    // locks at non-rough level 3 (own.median=20, noUpUntil=Infinity) -> cools to locked 16.7ms -> climbs to 0
+    {
+      const levels = qualityLevels(1);
+      const g = createGovernor(levels.length, 0, (i) => levels[i]!.rough === true);
+      // Stall drops to level 5
+      for (let t = 0; t < 8000; t += 200) g.frame(200, true);
+      expect(g.level).toBe(5);
+      // 20ms at levels 3..5, 26ms at levels 0..2: climbs 5 -> 4 -> 3 -> 2, fails trial at 2 -> locks at 3
+      for (let t = 0; t < 80_000; ) {
+        const gap = g.level >= 3 ? 20 : 26;
+        t += gap;
+        g.frame(gap, true);
+      }
+      expect(g.level).toBe(3);
+      // Device cools to locked 16.7ms (which is > 20 * 0.7 = 14ms, so only target-floor release unlocks it!)
+      for (let t = 0; t < 120_000; t += 16.7) g.frame(16.7, true);
+      expect(g.level).toBe(0);
+    }
+
+    // Part B: Eco 30fps (33.33ms) stall -> 44ms -> lookUp fails at 75ms -> cools to locked 33.3ms -> climbs to 0
+    {
+      const levels = qualityLevels(2, { maxPixelRatio: 1.5, allowSuperSample: false, preferHalfInk: true });
+      const g = createGovernor(levels.length, 0, (i) => levels[i]!.rough === true);
+      g.setTargetFrameMs?.(1000 / 30);
+      // Stall drops to bottom
+      for (let t = 0; t < 10_000; t += 200) g.frame(200, true);
+      const bottom = levels.length - 1;
+      expect(g.level).toBe(bottom);
+      // 44ms triggers lookUp probe; upper level fails at 75ms (> th.roughAt=66.7) -> locks at bottom (own.median=44, 44*0.7=30.8 < 33.3)
+      for (let t = 0; t < 30_000; ) {
+        const gap = g.level === bottom ? 44 : 75;
+        t += gap;
+        g.frame(gap, true);
+      }
+      expect(g.level).toBe(bottom);
+      // Cools to steady 33.3ms -> target-floor release unlocks and climbs to 0
+      for (let t = 0; t < 120_000; t += 33.3) g.frame(33.3, true);
+      expect(g.level).toBe(0);
+    }
+  });
+
+  test('6. failed trial > 50ms respects backoff and software GPU never probes upward', () => {
+    // Part A: Level 3 fails trial at 67ms vs level 4 at 50ms -> lookUp must NOT immediately re-probe level 3
+    {
+      const levels = qualityLevels(1);
+      const g = createGovernor(levels.length, 4, (i) => levels[i]!.rough === true);
+      // First get a normal fast promotion 4 -> 3 (16.7ms at level 4)
+      for (let t = 0; t < 20_000 && g.level === 4; t += 16.7) g.frame(16.7, true);
+      expect(g.level).toBe(3);
+      // Level 3 fails trial at 67ms (> crawl=50) -> returns to level 4 with downFrom={median:67, trial:true}, backoff=30s
+      let failedAt = 0;
+      for (let t = 0; t < 10_000 && g.level === 3; t += 67) {
+        g.frame(67, true);
+        failedAt = t;
+      }
+      expect(g.level).toBe(4);
+      // Now run 50ms at level 4 for 20s (< 30s backoff): must NOT immediately re-probe level 3!
+      const reprobes: number[] = [];
+      for (let t = 0; t < 20_000; t += 50) {
+        const to = g.frame(50, true);
+        if (to !== null && to < 4) reprobes.push(failedAt + t);
+      }
+      expect(reprobes).toEqual([]);
+    }
+
+    // Part B: SwiftShader (software: true) starts at bottom and performs 0 upward probes over 600s, even across idle
+    {
+      const levels = qualityLevels(1);
+      const bottom = levels.length - 1;
+      const g = createGovernor(levels.length, bottom, (i) => levels[i]!.rough === true, { software: true });
+      const changes: number[] = [];
+      let t = 0;
+      while (t < 600_000) {
+        // Active 30s at 100ms (bottom) / 180ms (above)
+        g.setTargetFrameMs?.(1000 / 60);
+        for (let a = 0; a < 30_000; ) {
+          const gap = g.level === bottom ? 100 : 180;
+          a += gap;
+          t += gap;
+          const to = g.frame(gap, true);
+          if (to !== null) changes.push(to);
+        }
+        // Idle 10s at 66.7ms (staticCache)
+        g.setTargetFrameMs?.(1000 / 15);
+        for (let i = 0; i < 150; i++) {
+          t += 66.7;
+          const to = g.frame(66.7, false);
+          if (to !== null) changes.push(to);
+        }
+      }
+      expect(changes).toEqual([]);
+      expect(g.level).toBe(bottom);
+    }
+  });
+
+  test('7. Visit-2 bottom-start with startup stall still recovers to level 0', () => {
+    const levels = qualityLevels(1);
+    const bottom = levels.length - 1;
+    const g = createGovernor(levels.length, bottom, (i) => levels[i]!.rough === true);
+    for (let t = 0; t < 180_000; ) {
+      const gap = t < 8000 ? 200 : 50;
+      t += gap;
+      g.frame(gap, true);
+    }
+    expect(g.level).toBe(0);
+  });
+
+  test('8. Eco 30fps scales th.crawl and th.busySlow properly', () => {
+    // Part A: At targetFrameMs=33.33ms, level 0 at 60ms -> level 1 at 45ms is NOT treated as a stall (60 <= th.crawl=83.33)
+    {
+      const levels = qualityLevels(2, { maxPixelRatio: 1.5, allowSuperSample: false, preferHalfInk: true });
+      // Non-rough bottom so it can step 0 -> 1 cleanly
+      const g = createGovernor(2, 0);
+      g.setTargetFrameMs?.(1000 / 30);
+      const changes: number[] = [];
+      for (let t = 0; t < 60_000; ) {
+        const gap = g.level === 0 ? 60 : 45;
+        t += gap;
+        const to = g.frame(gap, true);
+        if (to !== null) changes.push(to);
+      }
+      // Dropped 0 -> 1 (helped: 45 <= 60*0.85 = 51) and did NOT treat 60ms as a stall to probe back up
+      expect(g.level).toBe(1);
+      expect(changes).toEqual([1]);
+      expect(levels.length).toBeGreaterThan(1);
+    }
+
+    // Part B: At targetFrameMs=66.7ms (idle) and 40ms (25fps active), busy=true gap=66.7 work=2 is NOT 'slow'
+    {
+      const g = createGovernor(4, 0);
+      g.setTargetFrameMs?.(1000 / 15);
+      for (let t = 0; t < 30_000; t += 66.7) g.frame(66.7, true, true, 2);
+      expect(g.level).toBe(0);
+
+      g.setTargetFrameMs?.(40);
+      for (let t = 0; t < 30_000; t += 66.7) g.frame(66.7, true, true, 2);
+      expect(g.level).toBe(0);
+    }
+  });
+
+  test('9. active cadence switch (Eco 30fps -> Balanced 60fps) resets stale own pace', () => {
+    const g = createGovernor(3, 0);
+    g.setTargetFrameMs?.(1000 / 30);
+    // Establish own pace ~45ms in Eco 30fps (slow at all levels -> reverts to level 0 with own={median:45})
+    for (let t = 0; t < 40_000; t += 45) g.frame(45, true);
+    expect(g.level).toBe(0);
+
+    // Switch to Balanced 60fps where level 0 lags at 40ms and level 1 holds 16.7ms:
+    // 40ms must be judged 'slow' (not 'fast' against stale Eco own=45ms)
+    g.setTargetFrameMs?.(1000 / 60);
+    for (let t = 0; t < 20_000; ) {
+      const gap = g.level === 0 ? 40 : 16.7;
+      t += gap;
+      g.frame(gap, true);
+    }
+    expect(g.level).toBe(1);
+  });
+
+  test('10. stale downFrom is cleared after fast recovery via before', () => {
+    const levels = qualityLevels(1);
+    const g = createGovernor(levels.length, 1, (i) => levels[i]!.rough === true);
+    // Startup stall drops 1 -> 5
+    for (let t = 0; t < 8000; t += 200) g.frame(200, true);
+    expect(g.level).toBe(5);
+    // Fast 16.7ms recovers via `before` directly back to level 1
+    for (let t = 0; t < 20_000 && g.level > 1; t += 16.7) g.frame(16.7, true);
+    expect(g.level).toBe(1);
+    // Hold steady ok (20ms) for 5 minutes (thermal throttle): must NOT spuriously lookUp to level 0
+    for (let t = 0; t < 300_000; t += 20) g.frame(20, true);
+    expect(g.level).toBe(1);
+  });
+
+  test('120Hz Ultra protection: 16.7ms (60fps) frames mixed with 8.3ms never downgrade sharpness, while 33.3ms misses still do', () => {
+    // 60% 8.3ms + 40% 16.7ms on 120Hz ProMotion in Ultra (targetFrameMs=0) stays at level 0
+    const g1 = createGovernor(4);
+    for (let i = 0, t = 0; t < 30_000; i++) {
+      const gap = i % 5 >= 3 ? 16.7 : 8.3;
+      t += gap;
+      expect(g1.frame(gap, true)).toBeNull();
+    }
+    expect(g1.level).toBe(0);
+
+    // Genuine >60fps misses (33.3ms) mixed with 8.3ms still trigger downgrade
+    const g2 = createGovernor(4);
+    for (let i = 0, t = 0; t < 12_000; i++) {
+      const gap = g2.level === 0 && i % 5 >= 3 ? 33.3 : 8.3;
+      t += gap;
+      g2.frame(gap, true);
+    }
+    expect(g2.level).toBe(1);
+  });
+
+  test('stable reflects in-flight transitions, attempts, stall recovery, probes, and trials', () => {
+    const levels = qualityLevels(1);
+    const g = createGovernor(levels.length, 0, (i) => levels[i]!.rough === true);
+    expect(g.stable).toBe(true);
+
+    // Trigger startup stall -> pending / attempt / downFrom make stable=false
+    let sawUnstable = false;
+    for (let t = 0; t < 8000; t += 200) {
+      g.frame(200, true);
+      if (!g.stable) sawUnstable = true;
+    }
+    expect(sawUnstable).toBe(true);
+    expect(g.level).toBe(5);
+    expect(g.stable).toBe(false);
+
+    // Recover at 16.7ms back to level 0 and let trial expire -> stable becomes true again
+    for (let t = 0; t < 40_000; t += 16.7) g.frame(16.7, true);
+    expect(g.level).toBe(0);
+    expect(g.stable).toBe(true);
+  });
+
+  test('setInteractiveDown suppresses fastRun promotions and skips boundary frames on toggle only', () => {
+    const g = createGovernor(4, 2);
+    g.setInteractiveDown(true);
+    // Repeated calls with same boolean must not keep resetting skipCount
+    for (let t = 0; t < 30_000; t += 16.7) {
+      g.setInteractiveDown(true);
+      g.frame(16.7, true);
+    }
+    // Even after 30s of fast 16.7ms frames, interactiveDown suppresses promotion
+    expect(g.level).toBe(2);
+
+    // Toggling off skips 2 boundary frames (e.g. resize hitches) without downgrading
+    g.setInteractiveDown(false);
+    expect(g.frame(90, true)).toBeNull();
+    expect(g.frame(90, true)).toBeNull();
+    // Normal fast frames now promote up to level 0
+    for (let t = 0; t < 40_000; t += 16.7) g.frame(16.7, true);
+    expect(g.level).toBe(0);
+  });
+
+  test('softenLockout clears Infinity lockout and own pace so a cooled device can retry sharpness', () => {
+    const levels = qualityLevels(1);
+    const g = createGovernor(levels.length, 0, (i) => levels[i]!.rough === true);
+    // Stall drops to bottom
+    for (let t = 0; t < 8000; t += 200) g.frame(200, true);
+    expect(g.level).toBe(5);
+    // 50ms probes level 4 which fails at 67ms -> sets noUpUntil = Infinity with own.probe = true
+    for (let t = 0; t < 25_000; ) {
+      const gap = g.level === 5 ? 50 : 67;
+      t += gap;
+      g.frame(gap, true);
+    }
+    expect(g.level).toBe(5);
+    expect(g.stable).toBe(false);
+
+    // Call softenLockout (simulating long deep-sleep cool-down): clears Infinity lockout and own.probe
+    g.softenLockout();
+    expect(g.stable).toBe(true);
+    for (let t = 0; t < 100_000; t += 16.7) g.frame(16.7, true);
+    expect(g.level).toBe(0);
+    expect(g.stable).toBe(true);
   });
 });
