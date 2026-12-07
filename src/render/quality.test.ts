@@ -869,24 +869,105 @@ describe('unified governor invariants (I1-I6)', () => {
     expect(g.level).toBe(0);
   });
 
+  test('stable becomes true once probe climbs to level 0, probe hits cost boundary, normal slowdown settles at ok, or failed trial settles on faster lower level', () => {
+    const levels = qualityLevels(1);
+    const rough = (i: number) => levels[i]!.rough === true;
+
+    // (a) Weak-stall probe finishes climbing back to level 0 (Visit-2 bottom-start)
+    {
+      const g = createGovernor(levels.length, levels.length - 1, rough);
+      let sawUnstableDuringClimb = false;
+      for (let t = 0; t < 180_000; ) {
+        const gap = t < 8000 ? 200 : 50;
+        t += gap;
+        g.frame(gap, true);
+        if (t > 12_000 && g.level > 0 && !g.stable) sawUnstableDuringClimb = true;
+      }
+      expect(sawUnstableDuringClimb).toBe(true);
+      expect(g.level).toBe(0);
+      expect(g.stable).toBe(true);
+    }
+
+    // (b) Weak-stall probe hits cost boundary and settles with noUpUntil = Infinity
+    {
+      const g = createGovernor(levels.length, 0, rough);
+      for (let t = 0; t < 8000; t += 200) g.frame(200, true);
+      expect(g.level).toBe(5);
+      expect(g.stable).toBe(false);
+      // 50ms at level 5, 67ms above -> probes level 4, fails back to 5 with noUpUntil = Infinity
+      for (let t = 0; t < 25_000; ) {
+        const gap = g.level === 5 ? 50 : 67;
+        t += gap;
+        g.frame(gap, true);
+      }
+      expect(g.level).toBe(5);
+      expect(g.stable).toBe(true);
+    }
+
+    // (c) Normal GPU slowdown (21 < median <= 50) settles at ok (48-57fps)
+    for (const [slowGap, okGap] of [[33, 19], [22, 20]] as const) {
+      const g = createGovernor(levels.length, 0, rough);
+      for (let t = 0; t < 25_000; ) {
+        const gap = g.level === 0 ? slowGap : okGap;
+        t += gap;
+        g.frame(gap, true);
+      }
+      expect(g.level, `${slowGap}ms -> ${okGap}ms`).toBe(1);
+      expect(g.stable, `${slowGap}ms -> ${okGap}ms`).toBe(true);
+    }
+
+    // (d) Failed trial settles on the faster lower level (both fast lower level during backoff and slow lower level)
+    {
+      // Fast lower level (16.7ms) after level 0 fails trial at 33ms
+      const g = createGovernor(4, 1);
+      for (let t = 0; t < 20_000 && g.level === 1; t += 16.7) g.frame(16.7, true);
+      expect(g.level).toBe(0);
+      for (let t = 0; t < 10_000 && g.level === 0; t += 33) g.frame(33, true);
+      expect(g.level).toBe(1);
+      // One active window at faster lower level (still well within 30s backoff) clears downFrom -> stable=true
+      for (let t = 0; t < 5000; t += 16.7) g.frame(16.7, true);
+      expect(g.level).toBe(1);
+      expect(g.stable).toBe(true);
+    }
+    {
+      // Slow lower level (50ms) at bottom after level 4 fails trial at 67ms (50 < 67 * 0.85 = 56.95)
+      const bottom = levels.length - 1;
+      const g = createGovernor(levels.length, bottom, rough);
+      for (let t = 0; t < 20_000 && g.level === bottom; t += 16.7) g.frame(16.7, true);
+      expect(g.level).toBe(bottom - 1);
+      for (let t = 0; t < 10_000 && g.level === bottom - 1; t += 67) g.frame(67, true);
+      expect(g.level).toBe(bottom);
+      for (let t = 0; t < 8000; t += 50) g.frame(50, true);
+      expect(g.level).toBe(bottom);
+      expect(g.stable).toBe(true);
+    }
+  });
+
   test('softenLockout clears Infinity lockout and own pace so a cooled device can retry sharpness', () => {
     const levels = qualityLevels(1);
     const g = createGovernor(levels.length, 0, (i) => levels[i]!.rough === true);
     // Stall drops to bottom
     for (let t = 0; t < 8000; t += 200) g.frame(200, true);
     expect(g.level).toBe(5);
-    // 50ms probes level 4 which fails at 67ms -> sets noUpUntil = Infinity with own.probe = true
-    for (let t = 0; t < 25_000; ) {
-      const gap = g.level === 5 ? 50 : 67;
+    // 50ms at levels 4..5, 67ms at 0..3 -> climbs 5 -> 4 -> 3, fails at 3 -> locks at level 4 with noUpUntil = Infinity
+    for (let t = 0; t < 45_000; ) {
+      const gap = g.level >= 4 ? 50 : 67;
       t += gap;
       g.frame(gap, true);
     }
-    expect(g.level).toBe(5);
-    expect(g.stable).toBe(false);
-
-    // Call softenLockout (simulating long deep-sleep cool-down): clears Infinity lockout and own.probe
-    g.softenLockout();
+    expect(g.level).toBe(4);
     expect(g.stable).toBe(true);
+
+    // Without softenLockout, 40ms (> 50 * 0.7 = 35ms, > fastMedian) stays locked at level 4 because own.median=50 & noUpUntil=Infinity
+    for (let t = 0; t < 20_000; t += 40) g.frame(40, true);
+    expect(g.level).toBe(4);
+
+    // Call softenLockout (simulating long deep-sleep cool-down): clears Infinity lockout and own
+    g.softenLockout();
+    // Verify own was cleared: 40ms at level 4 (with 16.7ms at level 5) is now judged slow rather than fast against old own=50
+    for (let t = 0; t < 10_000 && g.level === 4; t += 40) g.frame(40, true);
+    expect(g.level).toBe(5);
+    // And once cooled to 16.7ms everywhere, lockout is gone so it climbs all the way to level 0
     for (let t = 0; t < 100_000; t += 16.7) g.frame(16.7, true);
     expect(g.level).toBe(0);
     expect(g.stable).toBe(true);

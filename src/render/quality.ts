@@ -375,7 +375,8 @@ export function createGovernor(
       return level;
     },
     get stable() {
-      return !pending && !attempt && !downFrom && !own?.probe && !(trial && clock <= trial.until);
+      const probing = Boolean(own?.probe) && level > 0 && noUpUntil !== Infinity;
+      return !pending && !attempt && !downFrom && !probing && !(trial && clock <= trial.until);
     },
     setTargetFrameMs(ms: number) {
       const next = Number.isFinite(ms) && ms > 0 ? ms : 0;
@@ -464,6 +465,10 @@ export function createGovernor(
       gaps = [];
       busyGaps = [];
       windowStart = clock;
+      if (downFrom?.trial && median > 0 && !(trial && clock <= trial.until) && median < downFrom.median * GOVERNOR.worth) {
+        // The lower level proved genuinely faster than the failed trial: no longer unproven.
+        downFrom = null;
+      }
       if (verdict === 'slow') {
         fastRun = 0;
         slowRun++;
@@ -497,7 +502,7 @@ export function createGovernor(
         if (to > level) {
           untested = false;
           attempt ??= { from: level, median, long: v.long };
-          downFrom = { median, trial: false };
+          downFrom = median > th.crawl ? { median, trial: false } : null;
           pending = { to, since: clock, up: false, now: median > th.crawl };
           slowRun = 0;
           // A level it had come back up to, that kept up for a while and no longer does (a level at
@@ -537,12 +542,15 @@ export function createGovernor(
         downFrom = null;
         if (noUpUntil === Infinity) noUpUntil = clock;
       }
-      if (attempt && verdict !== 'ok') {
-        if (median > 0 && level > attempt.from && attempt.median > th.crawl) before = attempt.from;
+      if (attempt && median > 0) {
+        if (verdict === 'fast' && level > attempt.from && attempt.median > th.crawl) before = attempt.from;
         attempt = null;
       }
       slowRun = 0;
-      if (trial && clock > trial.until) trial = null;
+      if (trial && clock > trial.until) {
+        trial = null;
+        if (level === 0 && own?.probe) own = { median: own.median, long: own.long };
+      }
       // Neither slow nor fast (40 to 60 a second), after a stall: perhaps sharper for the same.
       if (verdict === 'ok' && median > 0) lookUp(v);
       if (verdict === 'fast') {
